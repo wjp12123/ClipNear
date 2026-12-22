@@ -131,6 +131,24 @@ class Compare {
         WaitState("paired");
         Console.WriteLine("PASS probes, timeouts, denials, pending request, reconnect, no replay");
     }
+    static void Reconnect(){
+        WaitState("paired");
+        var times=new List<long>();
+        Sample("before reconnects");
+        for(int i=0;i<20;i++){
+            var watch=Stopwatch.StartNew();
+            using(var s=Connect()){
+                Check(Ask("probe")=="ok"&&s.ReadByte()==0,"reconnect probe");
+                s.WriteByte(0);
+                Pull(s);
+                times.Add(watch.ElapsedMilliseconds);
+            }
+            WaitState("paired");
+        }
+        times.Sort();
+        Console.WriteLine("20 reconnects through first pull: p50={0} p95={1} max={2} ms",times[9],times[18],times[19]);
+        Sample("after reconnects");
+    }
     static void Benchmark(){
         var timings=new List<double>();
         Sample("offline");
@@ -166,7 +184,7 @@ class Compare {
         try{
             bool reverse=args.Length>2;
             Start(args[0]);Pair();
-            Start(args[1]);Protocol();
+            Start(args[1]);Protocol();Reconnect();
             Start(args[0]);using(var s=Connect())Pull(s);
             Console.WriteLine("PASS C# -> Rust -> C#");
             Start(args[reverse?0:1]);Benchmark();
