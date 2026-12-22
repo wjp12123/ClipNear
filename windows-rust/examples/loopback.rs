@@ -1,0 +1,85 @@
+// Local test adapter only. Separate binary. No LAN, user state or text injection.
+#[path = "../src/identity.rs"]
+mod identity;
+#[path = "../src/link.rs"]
+mod link;
+#[allow(dead_code)] // The test host never reopens an existing window.
+#[path = "../src/ui.rs"]
+mod ui;
+use std::{
+    io::{self, BufRead},
+    net::Ipv4Addr,
+    thread,
+};
+use windows_sys::Win32::{
+    System::Threading::GetCurrentThreadId,
+    UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT},
+};
+fn main() -> io::Result<()> {
+    let name = std::env::args().nth(1).unwrap();
+    assert!(name.len() == 32 && name.bytes().all(|c| c.is_ascii_hexdigit()));
+    let dir = std::env::temp_dir().join(format!("clipnear-lab-{name}"));
+    ui::run(dir, Ipv4Addr::LOCALHOST, 45673, true, |link| {
+        let id = unsafe { GetCurrentThreadId() };
+        thread::spawn(move || {
+            println!("ready");
+            for input in io::stdin().lock().lines().map_while(Result::ok) {
+                match input.as_str() {
+                    "quit" => break,
+                    "arm" => {
+                        link.arm(true);
+                        println!("ok")
+                    }
+                    "state" => {
+                        let v = link.view();
+                        println!(
+                            "{}",
+                            if v.online {
+                                "online"
+                            } else if v.paired {
+                                "paired"
+                            } else {
+                                "new"
+                            }
+                        )
+                    }
+                    "probe" => {
+                        link.probe();
+                        println!("ok")
+                    }
+                    "forget" => {
+                        link.forget().unwrap();
+                        println!("ok")
+                    }
+                    "read" => {
+                        if !link.request(|reply| {
+                            println!(
+                                "{}",
+                                match reply {
+                                    Ok(v) if v == "测试文 🍏" => "text",
+                                    Ok(_) => "mismatch",
+                                    Err("连接已中断，请重试") => "dropped",
+                                    Err(_) => "denied",
+                                }
+                            )
+                        }) {
+                            println!("busy")
+                        }
+                    }
+                    _ => {
+                        if let Some(expected) = input.strip_prefix("match ") {
+                            let ok = link.view().code.as_deref() == Some(expected);
+                            link.answer(ok);
+                            println!("{}", if ok { "ok" } else { "mismatch" })
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+            unsafe {
+                PostThreadMessageW(id, WM_QUIT, 0, 0);
+            }
+        });
+    })
+}
