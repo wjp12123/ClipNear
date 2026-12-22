@@ -1,0 +1,431 @@
+use crate::identity::{certificate, hash, load, random, save};
+use rustls::{ServerConfig, ServerConnection, StreamOwned};
+use std::{
+    fs,
+    io::{self, Read, Write},
+    net::{IpAddr, Ipv4Addr, Shutdown, TcpListener, TcpStream, UdpSocket},
+    os::windows::io::{AsRawHandle, AsRawSocket, FromRawHandle, OwnedHandle},
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc, Arc, Mutex,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use subtle::ConstantTimeEq;
+use windows_sys::Win32::{
+    Foundation::WAIT_TIMEOUT,
+    Networking::WinSock::{WSAEventSelect, FD_CLOSE, FD_READ},
+    System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects},
+};
+use zeroize::Zeroizing;
+type Tls = StreamOwned<ServerConnection, TcpStream>;
+pub type Reply = Result<String, &'static str>;
+type Callback = Box<dyn FnOnce(Reply) + Send>;
+const IO_TIMEOUT: Duration = Duration::from_secs(8);
+pub fn local(ip: IpAddr) -> bool {
+    matches!(ip,IpAddr::V4(a) if a.is_private()||a.is_link_local()||a.is_loopback())
+}
+pub fn valid(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 16384
+        && !s
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+}
+fn error() -> io::Error {
+    io::Error::other("connection closed")
+}
+fn read<const N: usize>(s: &mut impl Read) -> io::Result<[u8; N]> {
+    let mut bytes = [0; N];
+    s.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+fn reply(s: &mut impl Read) -> io::Result<Reply> {
+    Ok(match read::<1>(s)?[0] {
+        1 => {
+            let size = u16::from_be_bytes(read(s)?) as usize;
+            if !(1..=16384).contains(&size) {
+                return Err(error());
+            }
+            let mut data = vec![0; size];
+            s.read_exact(&mut data)?;
+            let value = String::from_utf8(data).map_err(|_| error())?;
+            if valid(&value) {
+                Ok(value)
+            } else {
+                Err("仅支持单行文字")
+            }
+        }
+        2 => Err("请先解锁手机"),
+        3 => Err("剪贴板为空、无权读取或不是文字"),
+        4 => Err("请检查悬浮窗权限"),
+        5 => Err("已阻止传输敏感内容"),
+        6 => Err("文本超过 16 KiB"),
+        7 => Err("仅支持单行文字"),
+        _ => return Err(error()),
+    })
+}
+fn event() -> io::Result<OwnedHandle> {
+    unsafe {
+        let h = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
+        if h.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(OwnedHandle::from_raw_handle(h))
+    }
+}
+struct Peer {
+    socket: TcpStream,
+    wake: OwnedHandle,
+}
+// Block on socket closure or a UI request. Disable event selection before
+// restoring blocking I/O for TLS, so idle connections require no polling.
+impl Peer {
+    fn signal(&self) {
+        unsafe {
+            SetEvent(self.wake.as_raw_handle());
+        }
+    }
+    fn wait(&self, network: &OwnedHandle) -> io::Result<bool> {
+        let fd = self.socket.as_raw_socket() as usize;
+        let events = [network.as_raw_handle(), self.wake.as_raw_handle()];
+        unsafe {
+            if WSAEventSelect(fd, events[0] as isize, (FD_READ | FD_CLOSE) as i32) != 0 {
+                return Err(error());
+            }
+            let which = WaitForMultipleObjects(2, events.as_ptr(), 0, 30000);
+            if WSAEventSelect(fd, 0, 0) != 0 {
+                return Err(error());
+            }
+            self.socket.set_nonblocking(false)?;
+            match which {
+                1 => Ok(true),
+                WAIT_TIMEOUT => Ok(false),
+                _ => Err(error()),
+            }
+        }
+    }
+}
+#[derive(Default)]
+struct State {
+    phone: Option<[u8; 32]>,
+    until: Option<Instant>,
+    approval: Option<(String, mpsc::Sender<bool>)>,
+    pairing: bool,
+    peer: Option<Arc<Peer>>,
+    pending: Option<Callback>,
+}
+impl State {
+    fn stop(&mut self) {
+        if let Some(p) = self.peer.take() {
+            let _ = p.socket.shutdown(Shutdown::Both);
+            p.signal();
+        }
+        if let Some(done) = self.pending.take() {
+            done(Err("连接已中断，请重试"))
+        }
+    }
+    fn current(&self, p: &Arc<Peer>) -> bool {
+        self.peer
+            .as_ref()
+            .is_some_and(|active| Arc::ptr_eq(active, p))
+    }
+}
+pub struct View {
+    pub online: bool,
+    pub paired: bool,
+    pub waiting: bool,
+    pub code: Option<String>,
+}
+pub struct Link {
+    dir: PathBuf,
+    cert: Vec<u8>,
+    config: Arc<ServerConfig>,
+    state: Mutex<State>,
+    changed: Box<dyn Fn() + Send + Sync>,
+    slots: AtomicUsize,
+}
+impl Link {
+    pub fn start(
+        dir: PathBuf,
+        address: Ipv4Addr,
+        port: u16,
+        changed: impl Fn() + Send + Sync + 'static,
+    ) -> io::Result<Arc<Self>> {
+        let listener = TcpListener::bind((address, port))?;
+        fs::create_dir_all(&dir)?;
+        let (cert, config) = certificate(&dir)?;
+        let file = dir.join("phone.bin");
+        let phone = if file.try_exists()? {
+            Some(load(&file)?.try_into().map_err(|_| error())?)
+        } else {
+            None
+        };
+        let link = Arc::new(Self {
+            dir,
+            cert,
+            config: Arc::new(config),
+            state: Mutex::new(State {
+                phone,
+                ..Default::default()
+            }),
+            changed: Box::new(changed),
+            slots: AtomicUsize::new(0),
+        });
+        if !address.is_loopback() {
+            if let Ok(udp) = UdpSocket::bind((address, port)) {
+                let server = link.clone();
+                thread::spawn(move || {
+                    let mut buf = [0; 128];
+                    loop {
+                        match udp.recv_from(&mut buf) {
+                            Ok((n, from))
+                                if &buf[..n] == b"ClipNear/1?"
+                                    && local(from.ip())
+                                    && server.view().paired =>
+                            {
+                                let _ = udp.send_to(b"ClipNear/1!", from);
+                            }
+                            Ok(_) => {}
+                            Err(_) => thread::sleep(Duration::from_millis(500)),
+                        }
+                    }
+                });
+            }
+        }
+        let server = link.clone();
+        thread::spawn(move || {
+            for socket in listener.incoming() {
+                let Ok(socket) = socket else {
+                    thread::sleep(Duration::from_millis(500));
+                    continue;
+                };
+                if !socket.peer_addr().is_ok_and(|a| local(a.ip()))
+                    || server.slots.load(Ordering::Relaxed) >= 4
+                {
+                    continue;
+                }
+                server.slots.fetch_add(1, Ordering::Relaxed);
+                let worker = server.clone();
+                if thread::Builder::new()
+                    .spawn(move || {
+                        let _ = worker.serve(socket);
+                        worker.slots.fetch_sub(1, Ordering::Relaxed);
+                    })
+                    .is_err()
+                {
+                    server.slots.fetch_sub(1, Ordering::Relaxed);
+                }
+            }
+        });
+        Ok(link)
+    }
+    pub fn view(&self) -> View {
+        let st = self.state.lock().unwrap();
+        View {
+            online: st.peer.is_some(),
+            paired: st.phone.is_some(),
+            waiting: st.until.is_some_and(|t| t > Instant::now()),
+            code: st.approval.as_ref().map(|(c, _)| c.clone()),
+        }
+    }
+    pub fn arm(&self, on: bool) {
+        let mut st = self.state.lock().unwrap();
+        st.until = on.then(|| Instant::now() + Duration::from_secs(120));
+        if !on {
+            st.approval = None;
+        }
+    }
+    pub fn answer(&self, ok: bool) {
+        let mut st = self.state.lock().unwrap();
+        if let Some((_, tx)) = st.approval.take() {
+            let _ = tx.send(ok && st.until.is_some_and(|t| t > Instant::now()));
+        }
+        if !ok {
+            st.until = None
+        }
+    }
+    pub fn forget(&self) -> io::Result<()> {
+        let mut st = self.state.lock().unwrap();
+        fs::remove_file(self.dir.join("phone.bin"))?;
+        st.phone = None;
+        st.until = None;
+        st.stop();
+        drop(st);
+        (self.changed)();
+        Ok(())
+    }
+    pub fn probe(&self) {
+        let st = self.state.lock().unwrap();
+        if let Some(p) = &st.peer {
+            if st.pending.is_none() {
+                p.signal()
+            }
+        }
+    }
+    pub fn request(&self, done: impl FnOnce(Reply) + Send + 'static) -> bool {
+        let mut st = self.state.lock().unwrap();
+        if st.pending.is_some() || st.peer.is_none() {
+            return false;
+        }
+        st.pending = Some(Box::new(done));
+        st.peer.as_ref().unwrap().signal();
+        true
+    }
+    fn serve(&self, socket: TcpStream) -> io::Result<()> {
+        socket.set_nodelay(true)?;
+        socket.set_read_timeout(Some(IO_TIMEOUT))?;
+        socket.set_write_timeout(Some(IO_TIMEOUT))?;
+        let conn = ServerConnection::new(self.config.clone()).map_err(io::Error::other)?;
+        let mut s = StreamOwned::new(conn, socket);
+        let kind = read::<1>(&mut s)?[0];
+        let data = Zeroizing::new(read::<32>(&mut s)?);
+        if kind == 1 {
+            let deadline = {
+                let mut st = self.state.lock().unwrap();
+                if st.pairing || st.phone.is_some() {
+                    return Err(error());
+                }
+                let end = st.until.filter(|t| *t > Instant::now()).ok_or_else(error)?;
+                st.pairing = true;
+                end
+            };
+            let result = self.pair(&mut s, &data, deadline);
+            let mut st = self.state.lock().unwrap();
+            st.pairing = false;
+            st.approval = None;
+            if st.until == Some(deadline) {
+                st.until = None
+            }
+            drop(st);
+            (self.changed)();
+            return result;
+        }
+        if kind != 2 {
+            return Err(error());
+        }
+        let digest = hash(&data[..])?;
+        let peer = Arc::new(Peer {
+            socket: s.sock.try_clone()?,
+            wake: event()?,
+        });
+        {
+            let mut st = self.state.lock().unwrap();
+            if !st.phone.is_some_and(|v| bool::from(v.ct_eq(&digest))) {
+                return Err(error());
+            }
+            st.stop();
+            st.peer = Some(peer.clone());
+        }
+        (self.changed)();
+        let result = self.session(&mut s, &peer);
+        let mut st = self.state.lock().unwrap();
+        if st.current(&peer) {
+            st.stop()
+        }
+        drop(st);
+        (self.changed)();
+        result
+    }
+    fn pair(&self, s: &mut Tls, nonce: &[u8; 32], deadline: Instant) -> io::Result<()> {
+        let digest = hash(&[&self.cert[..], nonce].concat())?;
+        let code = digest[..6]
+            .iter()
+            .map(|b| format!("{b:02X}"))
+            .collect::<String>();
+        let (tx, rx) = mpsc::channel();
+        {
+            let mut st = self.state.lock().unwrap();
+            if st.until != Some(deadline) {
+                return Err(error());
+            }
+            st.approval = Some((code, tx));
+        }
+        s.write_all(&[7])?;
+        (self.changed)();
+        if rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) != Ok(true) {
+            return Err(error());
+        }
+        s.sock.set_read_timeout(Some(Duration::from_secs(90)))?;
+        if read::<1>(s)? != [3] {
+            return Err(error());
+        }
+        let token = Zeroizing::new(random()?);
+        s.write_all(&token[..])?;
+        s.sock.set_read_timeout(Some(IO_TIMEOUT))?;
+        if read::<1>(s)? != [4] {
+            return Err(error());
+        }
+        let mut st = self.state.lock().unwrap();
+        if st.until != Some(deadline) || st.phone.is_some() {
+            return Err(error());
+        }
+        let digest = hash(&token[..])?;
+        save(&self.dir.join("phone.bin"), &digest)?;
+        st.phone = Some(digest);
+        st.until = None;
+        drop(st);
+        s.write_all(&[5])
+    }
+    fn session(&self, s: &mut Tls, p: &Arc<Peer>) -> io::Result<()> {
+        s.write_all(&[5])?;
+        let network = event()?;
+        loop {
+            let signalled = p.wait(&network)?;
+            let pull = {
+                let st = self.state.lock().unwrap();
+                if !st.current(p) {
+                    return Err(error());
+                }
+                signalled && st.pending.is_some()
+            };
+            s.write_all(&[pull as u8])?;
+            if !pull {
+                if read::<1>(s)? != [0] {
+                    return Err(error());
+                }
+                continue;
+            }
+            let result = reply(s)?;
+            let mut st = self.state.lock().unwrap();
+            if !st.current(p) {
+                return Err(error());
+            }
+            let done = st.pending.take().ok_or_else(error)?;
+            drop(st);
+            done(result);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn boundaries() {
+        for s in [
+            "", "\r", "\n", "\t", "\0", "\u{7f}", "\u{85}", "\u{2028}", "\u{2029}",
+        ] {
+            assert!(!valid(s))
+        }
+        assert!(valid(&"🍏".repeat(4096)));
+        assert!(!valid(&"🍏".repeat(4097)));
+        assert!(local("172.31.1.2".parse().unwrap()));
+        assert!(!local("172.32.1.2".parse().unwrap()));
+    }
+    #[test]
+    fn reject_invalid_frames() {
+        for b in [
+            &[1u8, 0, 0][..],
+            &[1, 64, 1],
+            &[1, 0, 1, 255],
+            &[1, 0, 2, 65],
+            &[8],
+        ] {
+            assert!(reply(&mut &b[..]).is_err())
+        }
+        assert!(reply(&mut &[1, 0, 1, 10][..]).unwrap().is_err());
+    }
+}
