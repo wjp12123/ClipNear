@@ -15,7 +15,7 @@ New-Item -ItemType Directory -Force $BuildDir,$OutDir | Out-Null
 if($Target -ne 'android') {
     $csc=if($env:CSC_PATH){$env:CSC_PATH}else{(Get-Command csc.exe).Source}
     Run-Tool $csc @('/nologo','/target:winexe','/platform:x86','/optimize+','/utf8output','/codepage:65001','/r:System.Security.dll','/r:System.Drawing.dll','/r:System.Windows.Forms.dll',
-        "/out:$OutDir\ClipNear.exe","/win32icon:$PSScriptRoot\windows\app.ico","$PSScriptRoot\windows\Link.cs","$PSScriptRoot\windows\Desktop.cs")
+        "/out:$OutDir\ClipNear-CSharp.exe","/win32icon:$PSScriptRoot\windows\app.ico","$PSScriptRoot\windows\Link.cs","$PSScriptRoot\windows\Desktop.cs")
 }
 if($Target -eq 'windows'){return}
 if(!$BuildToolsDir){$BuildToolsDir="$env:ANDROID_HOME\build-tools\36.1.0"}

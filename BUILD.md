@@ -1,4 +1,8 @@
-# 从源码构建 ClipNear
+# 构建说明
+
+新版 Windows x64 客户端见 [Rust 构建与对照测试](windows-rust/README.md)。以下脚本构建安卓 v0.1.2 及 C# 回退版 ClipNear-CSharp.exe。
+
+## 安卓与 C# v0.1.2
 
 本版在 Windows 上直接调用工具链，无需 Gradle、Node 或联网拉取应用依赖。源码位于 `android` 和 `windows`。Windows 0.1.2 和协议测试指定 x86 目标以减少常驻内存，可在支持 32 位应用的 64 位 Windows 运行。
 

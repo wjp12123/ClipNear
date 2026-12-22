@@ -12,3 +12,5 @@
 *.bin
 protected.txt
 local.properties
+
+/windows-rust/target/

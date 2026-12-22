@@ -1,12 +1,20 @@
-# ClipNear 0.1.2 · 远程文本粘贴
+# ClipNear 0.1.3 · 远程文本粘贴
 
 在手机复制一行文字，在 Windows 输入框按 **Ctrl + Alt + V**。电脑原来的 **Ctrl + V** 仍然粘贴本机内容。
 
 仅支持同一局域网内的 Android → Windows 单向粘贴。手机需亮屏且已解锁，无需 Root、Shizuku、开发者模式或更换输入法。
 
-**下载 v0.1.2**　[Android 10 及以上 · APK](ClipNear.apk)　[Windows 10/11 · EXE](ClipNear.exe)　[SHA-256 校验值](SHA256SUMS.txt)
+**下载**　[Windows x64 · Rust v0.1.3](ClipNear.exe)　[Android 10 及以上 · v0.1.2](ClipNear.apk)　[旧版 C# · v0.1.2](ClipNear-CSharp.exe)　[SHA-256 校验值](SHA256SUMS.txt)
 
-打开文件页后点击下载原始文件。电脑端需要 .NET Framework 4.8，建议将 EXE 放到固定目录再开启自启动。
+打开文件页后点击下载原始文件。新版 Windows 客户端为原生 x64 程序。旧版 C# 需要 .NET Framework 4.8。建议将 EXE 放到固定目录再开启自启动。
+
+## 从 0.1.2 切换到 Rust
+
+1. 在系统托盘右键退出旧客户端，运行新版 `ClipNear.exe`。安卓端继续使用 v0.1.2。两个版本共用本机配对信息，无需解除配对。
+2. 单击托盘图标可打开面板。右键勾选「登录 Windows 后自动启动」，启动项会切换到当前 EXE。已配对时下次登录只显示托盘。
+3. 如需回退，退出 Rust，运行 `ClipNear-CSharp.exe`，在旧版托盘菜单重新勾选自启动。两版共用同一条启动项。解除配对将同时影响两个版本。
+
+[查看 Rust 构建说明](windows-rust/README.md)
 
 ## 从 0.1.1 更新
 
