@@ -1,0 +1,21 @@
+# ClipNear Windows 0.1.3
+
+Windows 10/11 x64，原生 Win32 窗口和托盘。对接 Android 0.1.2，协议和本地配对格式与旧 Windows 版兼容。首次启动请直接运行 ClipNear.exe。单击托盘图标打开面板，右键管理自启动或退出。
+
+## 构建
+
+在本目录使用 x64 Visual Studio 开发者 PowerShell，安装 Rust stable MSVC、C++ 构建工具和 Windows SDK，确保 rc.exe 在 PATH 中，或通过 RC_EXE 指定。发布时可运行下列命令隐藏构建机目录。示例使用 PowerShell 7。
+
+```powershell
+$env:CARGO_ENCODED_RUSTFLAGS = @('-C','target-feature=+crt-static','--remap-path-prefix',"$HOME=/build/user") -join [char]31
+cargo build --locked --release
+cargo test --locked
+```
+
+将 target/release/clipnear-rust.exe 复制为 ClipNear.exe。测试时在本目录运行以下命令。对照测试需要 Roslyn csc.exe，可通过 CSC_PATH 指定。端口 45673 仅绑定本机回环，临时配对与正式版隔离。报告仅包含状态、耗时和内存数值。
+
+```powershell
+./tests/compare.ps1 -Reverse
+```
+
+配对文件由 Windows 当前用户 DPAPI 保护。证书由系统生成，TLS 1.2 使用 rustls。仅在本机按下快捷键后请求文字。输入前再次检查前台窗口、焦点、按键和时限。手机断开或焦点变化时，请重新按快捷键。请勿在终端或密码框测试。
