@@ -1,0 +1,198 @@
+// Both servers and all credentials are local to this test. No real clipboard access.
+using System;
+using System.IO;
+using System.Linq;
+using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
+using System.Net.Security;
+using System.Runtime.InteropServices;
+using System.Security.Authentication;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading;
+using System.Collections.Generic;
+class Compare {
+    [StructLayout(LayoutKind.Sequential)]
+    struct Memory {
+        public uint cb, faults;
+        public UIntPtr peakWS,ws,peakPaged,paged,peakNon,non,commit,peakCommit,priv,privateWS;
+        public ulong shared;
+    }
+    [DllImport("psapi.dll")] static extern bool GetProcessMemoryInfo(IntPtr p,ref Memory m,int cb);
+    static Process server;
+    static string id;
+    static byte[] pin,token;
+    static int checks;
+    static void Check(bool ok,string name){
+        if(!ok)throw new Exception("Failed: "+name);
+        checks++;
+    }
+    static void Sample(string label){
+        var m=new Memory();
+        if(!GetProcessMemoryInfo(server.Handle,ref m,Marshal.SizeOf(m)))throw new Exception("memory");
+        Console.WriteLine("{0} privateWS={1:F2} totalWS={2:F2} commit={3:F2} MiB",label,m.privateWS.ToUInt64()/1048576d,m.ws.ToUInt64()/1048576d,m.priv.ToUInt64()/1048576d);
+    }
+    static void Send(string command){server.StandardInput.WriteLine(command);}
+    static string Receive(){
+        var line=server.StandardOutput.ReadLineAsync();
+        if(!line.Wait(12000)||line.Result==null)throw new Exception("No server response");
+        return line.Result;
+    }
+    static string Ask(string command){Send(command);return Receive();}
+    static void WaitState(string state,int ms=3000){
+        var watch=Stopwatch.StartNew();
+        while(Ask("state")!=state){if(watch.ElapsedMilliseconds>ms)throw new Exception("Waiting for "+state);Thread.Sleep(5);}
+    }
+    static void Stop(){
+        if(server==null)return;
+        if(!server.HasExited){Send("quit");if(!server.WaitForExit(3000))server.Kill();}
+        server.Dispose();server=null;
+    }
+    static void Start(string exe){
+        Stop();
+        var info=new ProcessStartInfo(exe,id){UseShellExecute=false,RedirectStandardInput=true,RedirectStandardOutput=true,CreateNoWindow=true};
+        var watch=Stopwatch.StartNew();
+        server=Process.Start(info);
+        Check(Receive()=="ready","start");
+        Console.WriteLine("{0} ready {1} ms",Path.GetFileName(exe),watch.ElapsedMilliseconds);
+    }
+    static SslStream Open(){
+        var tcp=new TcpClient{NoDelay=true};
+        tcp.Connect(IPAddress.Loopback,45673);
+        var stream=new SslStream(tcp.GetStream(),false,(o,c,ch,e)=>pin==null||pin.SequenceEqual(c.GetRawCertData()));
+        stream.ReadTimeout=4500;stream.WriteTimeout=4500;
+        stream.AuthenticateAsClient("ClipNear",null,SslProtocols.Tls12,false);
+        return stream;
+    }
+    static bool Rejected(byte kind,byte[] bytes){
+        using(var s=Open()){
+            s.Write(new[]{kind}.Concat(bytes).ToArray(),0,33);
+            try{return s.ReadByte()<0;}catch(IOException){return true;}
+        }
+    }
+    static void Pair(){
+        var nonce=new byte[32];
+        using(var rng=RandomNumberGenerator.Create())rng.GetBytes(nonce);
+        Check(Rejected(1,nonce),"closed pairing");
+        Check(Ask("arm")=="ok","arm");
+        using(var s=Open()){
+            pin=s.RemoteCertificate.GetRawCertData();
+            s.Write(new byte[]{1}.Concat(nonce).ToArray(),0,33);
+            Check(s.ReadByte()==7,"pair accepted");
+            using(var sha=SHA256.Create()){
+                var code=BitConverter.ToString(sha.ComputeHash(pin.Concat(nonce).ToArray()),0,6).Replace("-","");
+                Check(Ask("match "+code)=="ok","pair code");
+            }
+            s.WriteByte(3);
+            token=new BinaryReader(s).ReadBytes(32);
+            Check(token.Length==32,"session credential");
+            s.WriteByte(4);
+            Check(s.ReadByte()==5,"pair confirmation");
+        }
+        Check(Rejected(1,nonce),"second pair");
+        Check(Rejected(2,nonce),"unknown device");
+    }
+    static SslStream Connect(){
+        var s=Open();
+        s.Write(new byte[]{2}.Concat(token).ToArray(),0,33);
+        Check(s.ReadByte()==5,"pinned reconnect");
+        return s;
+    }
+    static readonly byte[] payload=Encoding.UTF8.GetBytes("测试文 🍏");
+    static readonly byte[] frame=new byte[]{1,0,(byte)payload.Length}.Concat(payload).ToArray();
+    static void Pull(SslStream s){
+        Send("read");Check(s.ReadByte()==1,"pull");
+        s.Write(frame,0,frame.Length);Check(Receive()=="text","UTF-8");
+    }
+    static void Protocol(){
+        WaitState("paired");
+        using(var s=Connect()){
+            Check(Ask("probe")=="ok"&&s.ReadByte()==0,"wake probe");
+            Send("read");Check(Ask("read")=="busy","concurrent pull");
+            s.WriteByte(0);Check(s.ReadByte()==1,"pending pull");
+            s.Write(frame,0,3);s.Write(frame,3,payload.Length);Check(Receive()=="text","fragmented UTF-8");
+            for(byte i=2;i<=7;i++){
+                Send("read");Check(s.ReadByte()==1,"request status");
+                s.WriteByte(i);Check(Receive()=="denied","denial");
+            }
+        }
+        WaitState("paired");
+        using(var s=Connect()){
+            Check(Ask("probe")=="ok"&&s.ReadByte()==0,"network probe");
+            WaitState("paired",11000);
+        }
+        using(var s=Connect()){Send("read");Check(s.ReadByte()==1,"pending");}
+        Check(Receive()=="dropped","cancel request");
+        using(var s=Connect()){
+            Check(Ask("probe")=="ok"&&s.ReadByte()==0,"no replay");
+            s.WriteByte(0);Pull(s);
+        }
+        WaitState("paired");
+        Console.WriteLine("PASS probes, timeouts, denials, pending request, reconnect, no replay");
+    }
+    static void Benchmark(){
+        var timings=new List<double>();
+        Sample("offline");
+        for(int n=0;n<40;n++){
+            using(var s=Connect()){
+                if(n==0){
+                    Thread.Sleep(1000);Sample("connected");
+                    var before=server.TotalProcessorTime;Thread.Sleep(3000);server.Refresh();
+                    Console.WriteLine("idle 3s CPU {0:F2} ms",(server.TotalProcessorTime-before).TotalMilliseconds);
+                }
+                for(int j=0;j<10;j++){
+                    var watch=Stopwatch.StartNew();Pull(s);timings.Add(watch.Elapsed.TotalMilliseconds);
+                    Thread.Sleep(5);
+                }
+                if(n%10==9)Sample("pulls="+timings.Count);
+                if(n==39){Thread.Sleep(2500);Sample("idle");}
+            }
+            WaitState("paired");
+        }
+        timings.Sort();Console.WriteLine("400 loopback pulls: median {0:F3} ms, p95 {1:F3} ms",timings[199],timings[379]);
+    }
+    static void Cleanup(){
+        Stop();
+        var dir=Path.Combine(Path.GetTempPath(),"clipnear-lab-"+id);
+        if(Directory.Exists(dir)){
+            foreach(var name in new[]{"pc.bin","phone.bin"})File.Delete(Path.Combine(dir,name));
+            Directory.Delete(dir);
+        }
+        pin=null;token=null;
+    }
+    static int Main(string[] args){
+        id=Guid.NewGuid().ToString("N");
+        try{
+            bool reverse=args.Length>2;
+            Start(args[0]);Pair();
+            Start(args[1]);Protocol();
+            Start(args[0]);using(var s=Connect())Pull(s);
+            Console.WriteLine("PASS C# -> Rust -> C#");
+            Start(args[reverse?0:1]);Benchmark();
+            Check(Ask("forget")=="ok"&&Rejected(2,token),"revoke");
+            Cleanup();id=Guid.NewGuid().ToString("N");
+            Start(args[1]);Pair();
+            Start(args[reverse?1:0]);Benchmark();
+            if(reverse){Start(args[0]);using(var s=Connect())Pull(s);}
+            Start(args[1]);using(var s=Connect())Pull(s);
+            Console.WriteLine("PASS Rust -> C# -> Rust");
+            if(reverse){
+                Start(args[1]);using(var s=Connect()){
+                    s.ReadTimeout=35000;
+                    for(int i=1;i<=4;i++){
+                        var watch=Stopwatch.StartNew();
+                        Check(s.ReadByte()==0&&watch.ElapsedMilliseconds>=29000,"idle heartbeat");
+                        s.WriteByte(0);
+                        Sample("heartbeat "+i);
+                    }
+                    Pull(s);
+                    Console.WriteLine("PASS idle heartbeat and subsequent pull");
+                }
+            }
+            Console.WriteLine("PASS "+checks+" assertions");
+            return 0;
+        }catch(Exception e){Console.Error.WriteLine(e.GetType().Name+" "+e.Message);return 1;}
+        finally{Cleanup();}
+    }
+}
