@@ -1,0 +1,14 @@
+/work/
+/signing/
+.vs/
+.env*
+*.log
+*.p12
+*.jks
+*.keystore
+*.pfx
+*.pem
+*.key
+*.bin
+protected.txt
+local.properties

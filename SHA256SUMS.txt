@@ -1,0 +1,2 @@
+0cc9c86ad2fe8ebfa3ab3a6caafe3370f3e4b33b13908762c6937b50bfb5f7e8  ClipNear.apk
+ada3e9bc6a21fa47ad276be2259841c749ce1ea4648733b1e0d01ff5a1c21dbb  ClipNear.exe
