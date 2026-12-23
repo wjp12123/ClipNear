@@ -148,6 +148,16 @@ class Compare {
             s.WriteByte(0);Pull(s);
         }
         WaitState("paired");
+        // Text has arrived, but the user has not released the shortcut yet.
+        using(var old=Connect()){
+            Pull(old);
+            Check(Ask("current")=="true","allow same connection");
+            using(var fresh=Connect()){
+                Check(Ask("current")=="false","reject queued text after connection replacement");
+                Pull(fresh);
+                Check(Ask("current")=="true","allow fresh request");
+            }
+        }
         Console.WriteLine("PASS probes, timeouts, denials, pending request, reconnect, no replay");
     }
     static void Reconnect(){

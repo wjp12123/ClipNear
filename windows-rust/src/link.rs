@@ -76,7 +76,7 @@ fn event() -> io::Result<OwnedHandle> {
         Ok(OwnedHandle::from_raw_handle(h))
     }
 }
-struct Peer {
+pub struct Peer {
     socket: TcpStream,
     wake: OwnedHandle,
 }
@@ -265,14 +265,18 @@ impl Link {
             }
         }
     }
-    pub fn request(&self, done: impl FnOnce(Reply) + Send + 'static) -> bool {
+    pub fn is_current(&self, peer: &Arc<Peer>) -> bool {
+        self.state.lock().unwrap().current(peer)
+    }
+    pub fn request(&self, done: impl FnOnce(Reply) + Send + 'static) -> Option<Arc<Peer>> {
         let mut st = self.state.lock().unwrap();
-        if st.pending.is_some() || st.peer.is_none() {
-            return false;
+        if st.pending.is_some() {
+            return None;
         }
+        let peer = st.peer.clone()?;
         st.pending = Some(Box::new(done));
-        st.peer.as_ref().unwrap().signal();
-        true
+        peer.signal();
+        Some(peer)
     }
     fn serve(&self, socket: TcpStream) -> io::Result<()> {
         socket.set_nodelay(true)?;

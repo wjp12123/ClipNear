@@ -22,6 +22,7 @@ fn main() -> io::Result<()> {
     ui::run(dir, Ipv4Addr::LOCALHOST, 45673, true, |link| {
         let id = unsafe { GetCurrentThreadId() };
         thread::spawn(move || {
+            let mut requested = None;
             println!("ready");
             for input in io::stdin().lock().lines().map_while(Result::ok) {
                 match input.as_str() {
@@ -43,6 +44,9 @@ fn main() -> io::Result<()> {
                             }
                         )
                     }
+                    "current" => {
+                        println!("{}", requested.as_ref().is_some_and(|p| link.is_current(p)))
+                    }
                     "probe" => {
                         link.probe();
                         println!("ok")
@@ -52,7 +56,7 @@ fn main() -> io::Result<()> {
                         println!("ok")
                     }
                     "read" => {
-                        if !link.request(|reply| {
+                        if let Some(peer) = link.request(|reply| {
                             println!(
                                 "{}",
                                 match reply {
@@ -63,6 +67,8 @@ fn main() -> io::Result<()> {
                                 }
                             )
                         }) {
+                            requested = Some(peer);
+                        } else {
                             println!("busy")
                         }
                     }

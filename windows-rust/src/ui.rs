@@ -171,6 +171,7 @@ fn inputs(text: &str) -> Vec<INPUT> {
         .collect()
 }
 struct Target {
+    peer: Arc<link::Peer>,
     windows: (HWND, HWND),
     when: Instant,
 }
@@ -501,11 +502,15 @@ pub fn run(
                     };
                     let out = tx.clone();
                     let when = Instant::now();
-                    if link.request(move |answer| {
+                    if let Some(peer) = link.request(move |answer| {
                         let _ = out.send(answer);
                         PostMessageW(handle as HWND, REPLY, 0, 0);
                     }) {
-                        target = Some(Target { windows, when });
+                        target = Some(Target {
+                            peer,
+                            windows,
+                            when,
+                        });
                     } else {
                         notice(h, "手机未连接，请检查两端状态")
                     }
@@ -529,7 +534,7 @@ pub fn run(
                     }
                     KillTimer(h, 3);
                     if let Some(value) = pending_text.take() {
-                        if !link.view().online || !t.send(&value) {
+                        if !link.is_current(&t.peer) || !t.send(&value) {
                             notice(h, "已取消输入，请保持连接和输入焦点不变并松开快捷键");
                         }
                         target = None;
