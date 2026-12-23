@@ -22,16 +22,6 @@ val Context.prefs get() = getSharedPreferences("pair", Context.MODE_PRIVATE)
 val Context.paired get() = prefs.contains("peer")
 val Context.enabled get() = paired && prefs.getBoolean("enabled", false)
 
-fun privateIp(address: String): Boolean {
-    val a = address.split('.').map { part ->
-        val number = part.toIntOrNull() ?: return false
-        if (number !in 0..255 || number.toString() != part) return false
-        number
-    }
-    return a.size == 4 && (a[0] == 10 || a[0] == 192 && a[1] == 168 ||
-        a[0] == 172 && a[1] in 16..31 || a[0] == 169 && a[1] == 254)
-}
-
 private fun wrappingKey(): SecretKey {
     val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
     val name = "clipnear-pair"
@@ -92,13 +82,20 @@ fun connect(address: String, pin: ByteArray?, net: Network?, onOpen: (Socket) ->
     }
 }
 
-fun Context.pair(address: String, onOpen: (Socket) -> Unit, approve: (String) -> Boolean) {
-    connect(address, null, null, onOpen).use { tls ->
+fun Context.pair(address:String, invite:Invite?, onOpen:(Socket)->Unit, approve:(String)->Boolean) {
+    // Try other local interfaces only before a pairing request has been sent.
+    val connection = if (invite==null) connect(address,null,null,onOpen)
+        else invite.hosts.firstNotNullOfOrNull {
+            try { connect(it,invite.pin,null,onOpen) } catch (_:IOException) { null }
+        } ?: throw IOException()
+    connection.use { tls ->
         val der = tls.session.peerCertificates[0].encoded
         val nonce = ByteArray(32).apply { SecureRandom().nextBytes(this) }
         val input = DataInputStream(tls.inputStream)
         val out = tls.outputStream
-        out.write(byteArrayOf(1) + nonce)
+        out.write(if(invite==null) 1 else 4)
+        out.write(nonce)
+        if(invite!=null) out.write(invite.id)
         if (input.read() != 7) throw IOException()
         tls.soTimeout = 90000
         val code = digest(der + nonce).take(6).joinToString("") { "%02X".format(it.toInt() and 255) }
@@ -109,7 +106,7 @@ fun Context.pair(address: String, onOpen: (Socket) -> Unit, approve: (String) ->
         token.fill(0)
         out.write(4)
         if (input.read() != 5) throw IOException()
-        check(prefs.edit().putString("peer",encrypted).putString("ip",address)
+        check(prefs.edit().putString("peer",encrypted).putString("ip",tls.inetAddress.hostAddress)
             .putBoolean("enabled", true).commit())
     }
 }

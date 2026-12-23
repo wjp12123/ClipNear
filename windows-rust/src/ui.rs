@@ -14,6 +14,7 @@ use windows_sys::{
     core::w,
     Win32::{
         Foundation::*,
+        Graphics::Gdi::{FillRect, GetStockObject, InvalidateRect, BLACK_BRUSH, WHITE_BRUSH},
         NetworkManagement::IpHelper::*,
         Networking::WinSock::AF_INET,
         System::{LibraryLoader::GetModuleHandleW, Registry::*},
@@ -28,7 +29,7 @@ const REPLY: u32 = WM_APP + 5;
 const RESTORE: u32 = WM_APP + 6;
 const TRAY_ACTION: u32 = WM_APP + 7;
 pub const OPEN: u32 = WM_APP + 8;
-pub const TITLE: *const u16 = w!("ClipNear  ·  Rust 0.2.0-dev");
+pub const TITLE: *const u16 = w!("ClipNear  ·  Rust 0.2.0-rc1");
 static TASKBAR: OnceLock<u32> = OnceLock::new();
 const RUN: *const u16 = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 fn wide(s: &str) -> Vec<u16> {
@@ -86,16 +87,16 @@ fn toggle_login() -> bool {
     }
 }
 
-fn addresses() -> String {
+fn addresses() -> Vec<String> {
     let mut size = 0;
     unsafe {
         GetIpAddrTable(null_mut(), &mut size, 0);
         if size < 4 {
-            return String::new();
+            return Vec::new();
         }
         let mut buf = vec![0u32; (size as usize).div_ceil(4)];
         if GetIpAddrTable(buf.as_mut_ptr().cast(), &mut size, 0) != 0 {
-            return String::new();
+            return Vec::new();
         }
         let rows = std::slice::from_raw_parts(
             buf.as_ptr().add(1).cast::<MIB_IPADDRROW_XP>(),
@@ -122,18 +123,43 @@ fn addresses() -> String {
             ips.push((rank, ip));
         }
         ips.sort_by_key(|entry| entry.0);
-        ips.iter()
-            .take(3)
-            .map(|(rank, a)| {
-                if *rank == 0 {
-                    format!("Wi-Fi  {a}")
-                } else {
-                    a.to_string()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("   ")
+        ips.iter().take(3).map(|(_, a)| a.to_string()).collect()
     }
+}
+
+use qrcodegen::{QrCode, QrCodeEcc};
+thread_local! {
+    static QR: std::cell::RefCell<Option<QrCode>> = const {std::cell::RefCell::new(None)};
+}
+unsafe fn paint_qr(item: &windows_sys::Win32::UI::Controls::DRAWITEMSTRUCT) {
+    let r = item.rcItem;
+    FillRect(item.hDC, &r, GetStockObject(WHITE_BRUSH));
+    QR.with_borrow(|value| {
+        let Some(q) = value else { return };
+        let n = q.size();
+        let scale = (r.right - r.left).min(r.bottom - r.top) / (n + 8);
+        let x0 = (r.left + r.right - n * scale) / 2;
+        let y0 = (r.top + r.bottom - n * scale) / 2;
+        let ink = GetStockObject(BLACK_BRUSH);
+        for y in 0..n {
+            for x in 0..n {
+                if q.get_module(x, y) {
+                    let left = x0 + x * scale;
+                    let top = y0 + y * scale;
+                    FillRect(
+                        item.hDC,
+                        &RECT {
+                            left,
+                            top,
+                            right: left + scale,
+                            bottom: top + scale,
+                        },
+                        ink,
+                    );
+                }
+            }
+        }
+    });
 }
 fn focus() -> Option<(HWND, HWND)> {
     let mut g = GUITHREADINFO {
@@ -214,6 +240,10 @@ fn notice(hwnd: HWND, message: &str) {
 unsafe extern "system" fn dialog(h: HWND, msg: u32, wp: usize, _lp: isize) -> isize {
     match msg {
         WM_INITDIALOG => 1,
+        WM_DRAWITEM if wp == 117 && _lp != 0 => {
+            paint_qr(&*(_lp as *const _));
+            1
+        }
         TRAY => {
             PostMessageW(h, TRAY_ACTION, wp, _lp);
             1
@@ -268,13 +298,60 @@ impl Panel {
         if unsafe { IsWindowVisible(self.h) } == 0 {
             return ok;
         }
+        let mut qr = None;
         let mut address = String::new();
         if !state.online && state.code.is_none() {
-            address = addresses();
+            let ips = addresses();
+            if state.waiting {
+                qr = self
+                    .link
+                    .invitation(&ips.join(","))
+                    .and_then(|v| QrCode::encode_text(&v, QrCodeEcc::Medium).ok());
+            }
+            address = ips.join("   ");
             if address.is_empty() {
                 address = "请先连接局域网".into()
             }
         }
+        let has_qr = qr.is_some();
+        QR.set(qr);
+        let sharing = self.link.sharing();
+        let (side, tip) = if state.code.is_some() {
+            ("两端确认", "逐组核对全部字符。\n若不一致，请拒绝本次配对。")
+        } else if state.paired {
+            (
+                if sharing {
+                    "手机取文已开启"
+                } else {
+                    "手机取文已关闭"
+                },
+                "手机主动获取电脑文字时，\n会替换手机剪贴板。\n授权仅在本次运行有效。",
+            )
+        } else {
+            (
+                "扫码配对",
+                "点击「开始配对」显示二维码。\n也可以在手机上输入左侧地址。",
+            )
+        };
+        unsafe {
+            let img = GetDlgItem(self.h, 117);
+            ShowWindow(img, if has_qr { SW_SHOW } else { SW_HIDE });
+            InvalidateRect(img, null(), 0);
+            for id in [118, 119] {
+                ShowWindow(
+                    GetDlgItem(self.h, id),
+                    if has_qr { SW_HIDE } else { SW_SHOW },
+                );
+            }
+            ShowWindow(
+                GetDlgItem(self.h, 120),
+                if state.paired { SW_SHOW } else { SW_HIDE },
+            );
+        }
+        let model = state
+            .model
+            .map(|m| format!("已连接  ·  {m}"))
+            .unwrap_or_else(|| "手机已连接".into());
         let (title, help, code, primary, secondary) = if let Some(c) = state.code {
             (
                 "核对手机上的配对码",
@@ -285,7 +362,7 @@ impl Panel {
             )
         } else if state.online {
             (
-                "手机已连接",
+                model.as_str(),
                 "在已解锁的手机上复制单行文字，然后在电脑输入框按下并松开快捷键。",
                 "Ctrl   +   Alt   +   V".into(),
                 "收起到托盘",
@@ -302,7 +379,7 @@ impl Panel {
         } else if state.waiting {
             (
                 "等待配对 · 两分钟内有效",
-                "在手机上输入下方局域网地址，点击「发起配对」。",
+                "在手机端扫码或输入下方地址，再在两端核对配对码。",
                 address,
                 "取消等待",
                 "退出",
@@ -310,13 +387,23 @@ impl Panel {
         } else {
             (
                 "连接你的手机",
-                "让两端连接同一 Wi-Fi，点击「开始配对」，再在手机上输入下方电脑地址。",
+                "让手机和电脑连接同一局域网。配对时请保持此窗口打开。",
                 address,
                 "开始配对",
                 "退出",
             )
         };
         for (id, text) in [
+            (118, side),
+            (119, tip),
+            (
+                120,
+                if sharing {
+                    "关闭授权"
+                } else {
+                    "允许手机取文"
+                },
+            ),
             (111, title),
             (112, help),
             (113, &code),
@@ -413,7 +500,10 @@ pub fn run(
             SetTimer(h, 2, 1000, None);
         }
         let mut change = null_mut();
-        NotifyUnicastIpAddressChange(AF_INET, Some(network), h, false, &mut change);
+        // Loopback tests inject probes explicitly. Host interface changes are unrelated.
+        if !addr.is_loopback() {
+            NotifyUnicastIpAddressChange(AF_INET, Some(network), h, false, &mut change);
+        }
         let hotkey = RegisterHotKey(
             h,
             1,
@@ -446,11 +536,7 @@ pub fn run(
                         }
                         3 => break,
                         4 => {
-                            if link.sharing() {
-                                link.set_sharing(false);
-                            } else if MessageBoxW(h,w!("允许已配对手机在电脑解锁时请求当前剪贴板文字？可能包含密码等隐私内容。仅在本次运行有效，可随时从托盘关闭。"),w!("ClipNear · 允许手机取文"),MB_YESNO|MB_DEFBUTTON2|MB_ICONWARNING)==IDYES {
-                                link.set_sharing(true);
-                            }
+                            PostMessageW(h, ACTION, 120, 0);
                         }
                         _ => {}
                     },
@@ -463,7 +549,7 @@ pub fn run(
                 CHANGE => {
                     panel.refresh(false);
                 }
-                WM_TIMER if m.wParam == 1 => {
+                WM_TIMER if m.hwnd == h && m.wParam == 1 => {
                     KillTimer(h, 1);
                     link.arm(false);
                     panel.refresh(false);
@@ -471,6 +557,13 @@ pub fn run(
                 ACTION => {
                     let st = link.view();
                     match m.wParam {
+                        120 if st.paired => {
+                            if link.sharing() {
+                                link.set_sharing(false);
+                            } else if MessageBoxW(h,w!("允许已配对手机在电脑解锁时请求当前剪贴板文字？可能包含密码等隐私内容。仅在本次运行有效，可随时从托盘关闭。"),w!("ClipNear · 允许手机取文"),MB_YESNO|MB_DEFBUTTON2|MB_ICONWARNING)==IDYES {
+                                link.set_sharing(true);
+                            }
+                        }
                         2 => panel.hide(),
                         114 if st.code.is_some() => {
                             // A queued click on “Cancel” cannot approve a newly arrived request.
@@ -531,7 +624,7 @@ pub fn run(
                         notice(h, "手机未连接，请检查两端状态")
                     }
                 }
-                REPLY | WM_TIMER if m.message == REPLY || m.wParam == 3 => {
+                REPLY | WM_TIMER if m.message == REPLY || (m.hwnd == h && m.wParam == 3) => {
                     if m.message == REPLY {
                         match rx.try_recv() {
                             Ok(Ok(value)) => pending_text = Some(value),
@@ -556,7 +649,7 @@ pub fn run(
                         target = None;
                     }
                 }
-                RESTORE | WM_TIMER if m.message == RESTORE || m.wParam == 2 => {
+                RESTORE | WM_TIMER if m.message == RESTORE || (m.hwnd == h && m.wParam == 2) => {
                     KillTimer(h, 2);
                     if panel.refresh(true) || panel.refresh(false) {
                         retries = 0;

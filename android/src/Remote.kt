@@ -22,14 +22,19 @@ class Remote : Service() {
     companion object {
         const val STATE = "app.clipnear.STATE"
         private const val CHANNEL = "link"
-        const val CONNECTED = "电脑已连接"
+        private enum class Phase { STOPPED, CONNECTING, NETWORK, RETRYING, ONLINE, INVALID }
+        private var phase=Phase.STOPPED
+        val online get() = phase==Phase.ONLINE
+        val invalid get() = phase==Phase.INVALID
+        var computer="Windows"
+            private set
         private const val RETRY = "app.clipnear.RETRY"
         private const val STOP = "app.clipnear.STOP"
         // Only accessed on the main thread by the activity, tile and service lifecycle.
         private var active: Remote? = null
         fun fetch(ctx: Context) {
             val service=active
-            if (service==null || !ctx.enabled || status!=CONNECTED) {
+            if (service==null || !ctx.enabled || !online) {
                 ctx.feedback("请先启用 ClipNear 并连接电脑")
                 return
             }
@@ -40,7 +45,12 @@ class Remote : Service() {
             val intent=Intent(ctx,Remote::class.java)
             if (retry) intent.action=RETRY
             try { ctx.startForegroundService(intent) }
-            catch (_: RuntimeException) { status = "系统拒绝启动，请打开应用重试" }
+            catch (_: RuntimeException) {
+                if (!online) {
+                    phase=Phase.STOPPED
+                    status="系统拒绝启动，请打开应用重试"
+                }
+            }
         }
     }
     private var fetching=false
@@ -129,9 +139,11 @@ class Remote : Service() {
             .setOngoing(true).setOnlyAlertOnce(true).setContentIntent(open)
             .addAction(Notification.Action.Builder(null as android.graphics.drawable.Icon?,"暂停",stop).build()).build()
     }
-    private fun update(text: String) {
+    private fun update(text:String,next:Phase=Phase.RETRYING,name:String="Windows") {
         Handler(mainLooper).post {
-            if (live && status != text) {
+            if (live && (status!=text || phase!=next || computer!=name)) {
+                phase=next
+                computer=name
                 status = text
                 getSystemService(NotificationManager::class.java)!!.notify(1,notification(text))
                 sendBroadcast(Intent(STATE).setPackage(packageName))
@@ -143,6 +155,7 @@ class Remote : Service() {
         active=this
         val nm = getSystemService(NotificationManager::class.java)!!
         nm.createNotificationChannel(NotificationChannel(CHANNEL,"远程粘贴",NotificationManager.IMPORTANCE_LOW))
+        phase=Phase.CONNECTING
         status = "准备连接"
         startForeground(1,notification(status),ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
         cm.registerDefaultNetworkCallback(callback)
@@ -166,15 +179,18 @@ class Remote : Service() {
         unregisterReceiver(screen)
         cm.unregisterNetworkCallback(callback)
         reconnect()
+        phase=Phase.STOPPED
+        computer="Windows"
         status="未运行"
         sendBroadcast(Intent(STATE).setPackage(packageName))
         super.onDestroy()
     }
 
     private fun runLink() {
-        val creds=try { credentials() } catch (_: Exception) { update("配对信息失效，请解除后重试"); return }
+        val creds=try { credentials() } catch (_: Exception) { update("配对信息失效，请解除后重试",Phase.INVALID); return }
         val pin=creds.copyOfRange(0,32)
         val retry=RetryPlan()
+        var named=true
         while (live && enabled) {
             if (wake.drainPermits()>0) retry.wake()
             val net=cm.activeNetwork
@@ -182,7 +198,7 @@ class Remote : Service() {
             if (net==null || caps==null || !(caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
                     caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))) {
                 currentNet=null
-                update("等待 Wi-Fi 或有线网络")
+                update("等待 Wi-Fi 或有线网络",Phase.NETWORK)
                 retry.wake()
                 if (live) wake.tryAcquire(120,TimeUnit.SECONDS)
                 continue
@@ -210,15 +226,31 @@ class Remote : Service() {
                     }.use { socket ->
                         val input=socket.inputStream
                         val out=socket.outputStream
-                        out.write(2)
+                        // Older desktops close unknown sessions. Retry their original handshake.
+                        val useName=named
+                        named=false
+                        out.write(if(useName) 5 else 2)
                         out.write(creds,32,32)
+                        if(useName){
+                            val model=deviceLabel(Build.MODEL,"Android").encodeToByteArray()
+                            out.write(model.size)
+                            out.write(model)
+                        }
                         if (input.read()!=5) throw IOException()
+                        val pc=if(useName){
+                            val size=input.read()
+                            if(size !in 1..80) throw IOException()
+                            val bytes=ByteArray(size)
+                            DataInputStream(input).readFully(bytes)
+                            named=true
+                            deviceLabel(bytes.decodeToString(),"Windows")
+                        }else "Windows"
                         established=true
                         if (ip!=saved && live && enabled) prefs.edit().putString("ip",ip).apply()
                         socket.soTimeout=75000
                         lastReceived=SystemClock.elapsedRealtime()
                         retry.connected()
-                        update(CONNECTED)
+                        update("电脑已连接",Phase.ONLINE,pc)
                         while (live && enabled) {
                             val command=input.read()
                             lastReceived=SystemClock.elapsedRealtime()

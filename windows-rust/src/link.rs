@@ -34,6 +34,13 @@ pub fn valid(s: &str) -> bool {
             .chars()
             .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
 }
+fn device_name(name: &str) -> bool {
+    !name.trim().is_empty()
+        && name.len() <= 80
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || " ._-()+".contains(c))
+}
 fn error() -> io::Error {
     io::Error::other("connection closed")
 }
@@ -112,6 +119,8 @@ impl Peer {
 struct State {
     phone: Option<[u8; 32]>,
     share: bool,
+    invite: Option<[u8; 16]>,
+    model: Option<String>,
     until: Option<Instant>,
     approval: Option<(String, mpsc::Sender<bool>)>,
     pairing: bool,
@@ -120,6 +129,7 @@ struct State {
 }
 impl State {
     fn stop(&mut self) {
+        self.model = None;
         if let Some(p) = self.peer.take() {
             let _ = p.socket.shutdown(Shutdown::Both);
             p.signal();
@@ -139,6 +149,7 @@ pub struct View {
     pub paired: bool,
     pub waiting: bool,
     pub code: Option<String>,
+    pub model: Option<String>,
 }
 pub struct Link {
     dir: PathBuf,
@@ -221,13 +232,32 @@ impl Link {
         let st = self.state.lock().unwrap();
         View {
             online: st.peer.is_some(),
+            model: st.model.clone(),
             paired: st.phone.is_some(),
             waiting: st.until.is_some_and(|t| t > Instant::now()),
             code: st.approval.as_ref().map(|(c, _)| c.clone()),
         }
     }
+    pub fn invitation(&self, hosts: &str) -> Option<String> {
+        let st = self.state.lock().unwrap();
+        if hosts.is_empty() || st.pairing || st.until? <= Instant::now() {
+            return None;
+        }
+        let hex = |b: &[u8]| b.iter().map(|v| format!("{v:02x}")).collect::<String>();
+        Some(format!(
+            "CN2|{}|{}|{}",
+            hosts,
+            hex(&st.invite?),
+            hex(&hash(&self.cert).ok()?)
+        ))
+    }
     pub fn arm(&self, on: bool) {
         let mut st = self.state.lock().unwrap();
+        st.invite = if on {
+            random().ok().map(|v| v[..16].try_into().unwrap())
+        } else {
+            None
+        };
         st.until = on.then(|| Instant::now() + Duration::from_secs(120));
         if !on {
             st.approval = None;
@@ -315,13 +345,19 @@ impl Link {
         let mut s = StreamOwned::new(conn, socket);
         let kind = read::<1>(&mut s)?[0];
         let data = Zeroizing::new(read::<32>(&mut s)?);
-        if kind == 1 {
+        if kind == 1 || kind == 4 {
+            let invite = if kind == 4 {
+                Some(read::<16>(&mut s)?)
+            } else {
+                None
+            };
             let deadline = {
                 let mut st = self.state.lock().unwrap();
-                if st.pairing || st.phone.is_some() {
+                if st.pairing || st.phone.is_some() || (kind == 4 && invite != st.invite) {
                     return Err(error());
                 }
                 let end = st.until.filter(|t| *t > Instant::now()).ok_or_else(error)?;
+                st.invite = None;
                 st.pairing = true;
                 end
             };
@@ -336,9 +372,24 @@ impl Link {
             (self.changed)();
             return result;
         }
-        if !matches!(kind, 2 | 3) {
+        if !matches!(kind, 2 | 3 | 5) {
             return Err(error());
         }
+        let model = if kind == 5 {
+            let len = read::<1>(&mut s)?[0] as usize;
+            if !(1..=80).contains(&len) {
+                return Err(error());
+            }
+            let mut buf = vec![0; len];
+            s.read_exact(&mut buf)?;
+            let name = String::from_utf8(buf).map_err(|_| error())?;
+            if !device_name(&name) {
+                return Err(error());
+            }
+            Some(name)
+        } else {
+            None
+        };
         let digest = hash(&data[..])?;
         let peer = Arc::new(Peer {
             socket: s.sock.try_clone()?,
@@ -363,10 +414,11 @@ impl Link {
                 };
             }
             st.stop();
+            st.model = model;
             st.peer = Some(peer.clone());
         }
         (self.changed)();
-        let result = self.session(&mut s, &peer);
+        let result = self.session(&mut s, &peer, kind == 5);
         let mut st = self.state.lock().unwrap();
         if st.current(&peer) {
             st.stop()
@@ -394,7 +446,9 @@ impl Link {
         if rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) != Ok(true) {
             return Err(error());
         }
-        s.sock.set_read_timeout(Some(Duration::from_secs(90)))?;
+        let left = deadline.saturating_duration_since(Instant::now());
+        s.sock
+            .set_read_timeout(Some(left.min(Duration::from_secs(90))))?;
         if read::<1>(s)? != [3] {
             return Err(error());
         }
@@ -405,7 +459,7 @@ impl Link {
             return Err(error());
         }
         let mut st = self.state.lock().unwrap();
-        if st.until != Some(deadline) || st.phone.is_some() {
+        if st.until != Some(deadline) || Instant::now() >= deadline || st.phone.is_some() {
             return Err(error());
         }
         let digest = hash(&token[..])?;
@@ -415,8 +469,16 @@ impl Link {
         drop(st);
         s.write_all(&[5])
     }
-    fn session(&self, s: &mut Tls, p: &Arc<Peer>) -> io::Result<()> {
+    fn session(&self, s: &mut Tls, p: &Arc<Peer>, named: bool) -> io::Result<()> {
         s.write_all(&[5])?;
+        if named {
+            let name = std::env::var("COMPUTERNAME")
+                .ok()
+                .filter(|n| device_name(n))
+                .unwrap_or_else(|| "Windows".into());
+            s.write_all(&[name.len() as u8])?;
+            s.write_all(name.as_bytes())?;
+        }
         let network = event()?;
         loop {
             let signalled = p.wait(&network)?;

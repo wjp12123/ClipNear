@@ -1,19 +1,26 @@
 #pragma code_page(65001)
 1 ICON "app.ico"
-101 DIALOGEX 0,0,270,193
+101 DIALOGEX 0,0,388,212
 STYLE 0x80C800C8
 EXSTYLE 0x00040000
-CAPTION "ClipNear  ·  Rust 0.2.0-dev"
+CAPTION "ClipNear  ·  Rust 0.2.0-rc1"
 FONT 10,"Microsoft YaHei UI",400,0,134
 BEGIN
- LTEXT "ClipNear   /   Android  →  Windows", 110, 14, 12, 243, 14
- CONTROL "", -1, "STATIC", 0x50000010, 14, 32, 242, 1
- LTEXT "", 111, 14, 43, 242, 16
- LTEXT "", 112, 14, 63, 242, 34
- CTEXT "", 113, 10, 99, 250, 18
- PUSHBUTTON "", 114, 14, 124, 144, 25
- PUSHBUTTON "", 115, 165, 124, 91, 25
- LTEXT "仅在按快捷键时读取。关闭窗口可收起到托盘。", 116, 14, 160, 242, 25
+ LTEXT "ClipNear    /    手机与电脑", 110, 16, 12, 212, 16
+ RTEXT "局域网  ·  按需取文", -1, 232, 12, 140, 16
+ CONTROL "", -1, "STATIC", 0x50000010, 16, 32, 356, 1
+ LTEXT "", 111, 16, 44, 196, 20
+ LTEXT "", 112, 16, 68, 196, 40
+ LTEXT "", 113, 16, 111, 196, 30
+ PUSHBUTTON "", 114, 16, 148, 108, 24
+ PUSHBUTTON "", 115, 130, 148, 80, 24
+ CONTROL "", -1, "STATIC", 0x50000011, 220, 44, 1, 128
+ CONTROL "", 117, "STATIC", 0x4000000D, 230, 43, 148, 130
+ CTEXT "", 118, 233, 58, 141, 30
+ CTEXT "", 119, 233, 94, 141, 48
+ PUSHBUTTON "", 120, 242, 148, 124, 24
+ CONTROL "", -1, "STATIC", 0x50000010, 16, 181, 356, 1
+ LTEXT "仅在主动取文时读取。关闭窗口可收起到托盘。", 116, 16, 190, 356, 18
 END
 1 VERSIONINFO
 FILEVERSION 0,2,0,0
@@ -24,8 +31,8 @@ BEGIN
  BEGIN
   BLOCK "080404B0"
   BEGIN
-   VALUE "FileDescription","ClipNear Rust 0.2.0-dev"
-   VALUE "FileVersion","0.2.0-dev"
+   VALUE "FileDescription","ClipNear Rust 0.2.0-rc1"
+   VALUE "FileVersion","0.2.0-rc1"
    VALUE "ProductName","ClipNear Rust"
   END
  END

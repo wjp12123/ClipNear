@@ -23,6 +23,13 @@ $platform="$env:ANDROID_HOME\platforms\android-36\android.jar"
 $java="$env:JAVA_HOME\bin\java.exe"
 $jar=if($env:JAR_EXE){$env:JAR_EXE}else{"$env:JAVA_HOME\bin\jar.exe"}
 $stdlib="$env:KOTLIN_HOME\lib\kotlin-stdlib.jar"
+$zxing="$BuildDir\zxing-core-3.5.3.jar"
+if(!(Test-Path $zxing)){
+    Invoke-WebRequest 'https://repo.maven.apache.org/maven2/com/google/zxing/core/3.5.3/core-3.5.3.jar' -OutFile $zxing
+}
+if((Get-FileHash $zxing).Hash -ne '8D8064C1636FDAEF7189DD9055C7D59950A8940A12F2293956446EC3C109FD82'){
+    throw 'ZXing checksum mismatch'
+}
 $src="$PSScriptRoot\android"
 $job=Join-Path $BuildDir ([Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force "$job\generated","$job\classes","$job\dex" | Out-Null
@@ -30,10 +37,10 @@ Run-Tool "$BuildToolsDir\aapt2.exe" @('compile','--dir',"$src\res",'-o',"$job\re
 Run-Tool "$BuildToolsDir\aapt2.exe" @('link','-I',$platform,'--manifest',"$src\AndroidManifest.xml",'--java',"$job\generated",'-o',"$job\app.apk","$job\res.zip")
 Run-Tool "$env:JAVA_HOME\bin\javac.exe" @('-Xlint:-options','--release','8','-d',"$job\classes","$job\generated\app\clipnear\R.java")
 $sources=(Get-ChildItem "$src\src\*.kt").FullName
-Run-Tool $java (@('-Xmx1200m','-cp',"$env:KOTLIN_HOME\lib\*",'org.jetbrains.kotlin.cli.jvm.K2JVMCompiler','-no-reflect','-no-stdlib','-jvm-target','1.8','-classpath',"$platform;$stdlib;$job\classes",'-d',"$job\classes")+$sources)
+Run-Tool $java (@('-Xmx1200m','-cp',"$env:KOTLIN_HOME\lib\*",'org.jetbrains.kotlin.cli.jvm.K2JVMCompiler','-no-reflect','-no-stdlib','-jvm-target','1.8','-classpath',"$platform;$stdlib;$zxing;$job\classes",'-d',"$job\classes")+$sources)
 Run-Tool $jar @('cf',"$job\compiled.jar",'-C',"$job\classes",'.')
-Run-Tool $java @('-Xmx1500m','-cp',"$BuildToolsDir\lib\d8.jar",'com.android.tools.r8.D8','--release','--min-api','29','--lib',$platform,'--output',"$job\dex","$job\compiled.jar",$stdlib)
-Run-Tool $jar @('uf',"$job\app.apk",'-C',"$job\dex",'classes.dex')
+Run-Tool $java @('-Xmx1500m','-cp',"$BuildToolsDir\lib\d8.jar",'com.android.tools.r8.D8','--release','--min-api','29','--lib',$platform,'--output',"$job\dex","$job\compiled.jar",$stdlib,$zxing)
+Run-Tool $jar @('uf',"$job\app.apk",'-C',"$job\dex",'classes.dex','-C',$PSScriptRoot,'QR-LICENSES.txt')
 Run-Tool "$BuildToolsDir\zipalign.exe" @('-f','4',"$job\app.apk","$job\aligned.apk")
 New-Item -ItemType Directory -Force $SigningDir | Out-Null
 $pass="$SigningDir\protected.txt"

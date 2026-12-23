@@ -36,6 +36,15 @@ fn main() -> io::Result<()> {
                         link.arm(true);
                         println!("ok")
                     }
+                    "invite" if !std::io::IsTerminal::is_terminal(&io::stdout()) => {
+                        // Isolated fixture only. Send directly to the test driver's pipe.
+                        println!("{}", link.invitation("192.168.1.2").unwrap_or_default())
+                    }
+                    "cancel" => {
+                        link.arm(false);
+                        println!("ok")
+                    }
+                    "model" => println!("{}", link.view().model.as_deref() == Some("测试手机")),
                     "state" => {
                         let v = link.view();
                         println!(

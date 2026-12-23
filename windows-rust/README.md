@@ -1,6 +1,6 @@
-# ClipNear Windows 0.1.4-rc1
+# ClipNear Windows 0.2.0-rc1
 
-Windows 10/11 x64，原生 Win32 窗口和托盘。对接 Android 0.1.4-rc1，兼容 Android 0.1.2，协议和本地配对格式与旧 Windows 版兼容。首次启动请直接运行 ClipNear.exe。单击托盘图标打开面板，右键管理自启动或退出。
+Windows 10/11 x64，原生 Win32 窗口和托盘。对接 Android 0.2.0-rc1，兼容 Android 0.1.2，协议和本地配对格式与旧 Windows 版兼容。首次启动请直接运行 ClipNear.exe。单击托盘图标打开面板，右键管理自启动或退出。
 
 ## 构建
 
@@ -18,4 +18,4 @@ cargo test --locked
 ./tests/compare.ps1 -Reverse
 ```
 
-配对文件由 Windows 当前用户 DPAPI 保护。证书由系统生成，TLS 1.2 使用 rustls。仅在本机按下快捷键后请求文字。输入前再次检查前台窗口、焦点、按键和时限。手机断开或焦点变化时，请重新按快捷键。请勿在终端或密码框测试。
+配对文件由 Windows 当前用户 DPAPI 保护。证书由系统生成，TLS 1.2 使用 rustls。仅在本机按下快捷键后请求手机文字。反向请求通过独立短连接，仅允许已授权且主连接在线的配对设备。二维码由 qrcodegen 在本地生成。输入前再次检查前台窗口、焦点、按键和时限。手机断开或焦点变化时，请重新按快捷键。请勿在终端或密码框测试。

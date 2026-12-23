@@ -1,10 +1,10 @@
 # 构建说明
 
-新版 Windows x64 客户端见 [Rust 构建与对照测试](windows-rust/README.md)。以下脚本构建安卓 v0.1.4-rc1 及 C# 回退版 ClipNear-CSharp.exe。
+新版 Windows x64 客户端见 [Rust 构建与对照测试](windows-rust/README.md)。以下脚本构建安卓 v0.2.0-rc1 及 C# 回退版 ClipNear-CSharp.exe。
 
 ## 安卓与 C# 回退版
 
-本版在 Windows 上直接调用工具链，无需 Gradle、Node 或联网拉取应用依赖。源码位于 `android` 和 `windows`。Windows 0.1.2 和协议测试指定 x86 目标以减少常驻内存，可在支持 32 位应用的 64 位 Windows 运行。
+本版在 Windows 上直接调用工具链，无需 Gradle 或 Node。安卓首次构建从 Maven Central 下载 ZXing Core 3.5.3 到 BuildDir，校验 SHA-256 后使用。离线构建可预先将 zxing-core-3.5.3.jar 放入该目录。扫码依赖许可见 QR-LICENSES.txt。源码位于 `android` 和 `windows`。Windows 0.1.2 和协议测试指定 x86 目标以减少常驻内存，可在支持 32 位应用的 64 位 Windows 运行。
 
 ## 工具版本
 
@@ -30,6 +30,10 @@ $local = Join-Path (Split-Path $PWD -Parent) 'ClipNear-local'
 ```powershell
 kotlinc android/src/RetryPlan.kt tests/RetryPlanTest.kt -include-runtime -d "$local/retry-test.jar"
 java -jar "$local/retry-test.jar"
+kotlinc android/src/Invite.kt tests/InviteTest.kt -include-runtime -d "$local/invite-test.jar"
+java -jar "$local/invite-test.jar"
+kotlinc android/src/DesktopText.kt tests/DesktopTextTest.kt -include-runtime -d "$local/text-test.jar"
+java -jar "$local/text-test.jar"
 ```
 
 首次构建 APK 会在指定的私有签名目录生成本地签名材料，口令由当前 Windows 用户的 DPAPI 保护。要覆盖升级须使用原签名，请妥善保管并排除在版本控制和发布包之外。本次构建的签名材料未收入交付包。在其他环境自行构建时，签名不同，可能要先卸载旧版并重新配对。

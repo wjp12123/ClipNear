@@ -67,20 +67,40 @@ class Compare {
     }
     static bool Rejected(byte kind,byte[] bytes){
         using(var s=Open()){
-            s.Write(new[]{kind}.Concat(bytes).ToArray(),0,33);
+            s.Write(new[]{kind}.Concat(bytes).ToArray(),0,1+bytes.Length);
             try{return s.ReadByte()<0;}catch(IOException){return true;}
         }
     }
-    static void Pair(){
+    static byte[] Hex(string text) {
+        return Enumerable.Range(0,text.Length/2).Select(i=>Convert.ToByte(text.Substring(i*2,2),16)).ToArray();
+    }
+    static void Pair(bool scan=false){
         var nonce=new byte[32];
         using(var rng=RandomNumberGenerator.Create())rng.GetBytes(nonce);
         Check(Rejected(1,nonce),"closed pairing");
         Check(Ask("arm")=="ok","arm");
+        byte[] invite=null, fingerprint=null;
+        if(scan){
+            var first=Ask("invite");
+            var button=GetDlgItem(Dialog(),114);
+            Check(button!=IntPtr.Zero && PostMessage(button,0x113,(IntPtr)1,IntPtr.Zero),"child timer");
+            Thread.Sleep(100);
+            Check(first.Length>0 && Ask("invite")==first,"button timer must not expire QR");
+            var old=Hex(first.Split('|')[2]);
+            Check(Ask("cancel")=="ok"&&Ask("invite")=="","cancel invite");
+            Check(Ask("arm")=="ok","new invite");
+            Check(Rejected(4,nonce.Concat(old).ToArray()),"reject previous invitation");
+            var parts=Ask("invite").Split('|');
+            Check(parts.Length==4&&parts[0]=="CN2"&&parts[1]=="192.168.1.2","QR fields");
+            invite=Hex(parts[2]);fingerprint=Hex(parts[3]);
+        }
         using(var s=Open()){
             pin=s.RemoteCertificate.GetRawCertData();
-            s.Write(new byte[]{1}.Concat(nonce).ToArray(),0,33);
+            var request=new[]{(byte)(scan?4:1)}.Concat(nonce).Concat(invite??new byte[0]).ToArray();
+            s.Write(request,0,request.Length);
             Check(s.ReadByte()==7,"pair accepted");
             using(var sha=SHA256.Create()){
+                if(scan)Check(sha.ComputeHash(pin).SequenceEqual(fingerprint)&&Ask("invite")=="","pin and consumed invitation");
                 var code=BitConverter.ToString(sha.ComputeHash(pin.Concat(nonce).ToArray()),0,6).Replace("-","");
                 Check(Ask("match "+code)=="ok","pair code");
             }
@@ -92,6 +112,20 @@ class Compare {
         }
         Check(Rejected(1,nonce),"second pair");
         Check(Rejected(2,nonce),"unknown device");
+    }
+    static void NamedSession(){
+        using(var s=Open()){
+            var model=Encoding.UTF8.GetBytes("测试手机");
+            var msg=new byte[]{5}.Concat(token).Concat(new[]{(byte)model.Length}).Concat(model).ToArray();
+            s.Write(msg,0,msg.Length);
+            Check(s.ReadByte()==5,"named hello");
+            var n=s.ReadByte();
+            Check(n>0&&n<=80&&new BinaryReader(s).ReadBytes(n).Length==n,"computer label");
+            Check(Ask("model")=="true","phone label");
+            Pull(s);
+        }
+        WaitState("paired");
+        Check(Ask("model")=="false","label cleared");
     }
     static SslStream Connect(){
         var s=Open();
@@ -108,17 +142,20 @@ class Compare {
     [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern IntPtr FindWindowEx(IntPtr parent,IntPtr after,string cls,string title);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h,out uint pid);
     [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h,uint msg,IntPtr wp,IntPtr lp);
-    static void Resume(int reason){
+    [DllImport("user32.dll")] static extern IntPtr GetDlgItem(IntPtr h,int id);
+    static IntPtr Dialog(){
         // Only the hidden test dialog, never broadcast to the desktop.
         var h=IntPtr.Zero;
         while((h=FindWindowEx(IntPtr.Zero,h,"#32770",null))!=IntPtr.Zero){
             uint pid;
             GetWindowThreadProcessId(h,out pid);
             if(pid!=server.Id)continue;
-            Check(PostMessage(h,0x218,(IntPtr)reason,IntPtr.Zero),"WM_POWERBROADCAST");
-            return;
+            return h;
         }
         throw new Exception("Missing test dialog");
+    }
+    static void Resume(int reason){
+        Check(PostMessage(Dialog(),0x218,(IntPtr)reason,IntPtr.Zero),"WM_POWERBROADCAST");
     }
     [DllImport("kernel32.dll")] static extern bool SetHandleInformation(IntPtr handle,uint mask,uint flags);
     static void Discovery(string exe){
@@ -273,7 +310,7 @@ class Compare {
             Start(args[reverse?0:1]);Benchmark();
             Check(Ask("forget")=="ok"&&Rejected(2,token),"revoke");
             Cleanup();id=Guid.NewGuid().ToString("N");
-            Start(args[1]);Pair();
+            Start(args[1]);Pair(true);NamedSession();
             Start(args[reverse?1:0]);Benchmark();
             if(reverse){Start(args[0]);using(var s=Connect())Pull(s);}
             Start(args[1]);using(var s=Connect())Pull(s);
@@ -283,7 +320,8 @@ class Compare {
                     s.ReadTimeout=35000;
                     for(int i=1;i<=4;i++){
                         var watch=Stopwatch.StartNew();
-                        Check(s.ReadByte()==0&&watch.ElapsedMilliseconds>=29000,"idle heartbeat");
+                        Check(s.ReadByte()==0,"idle heartbeat");
+                        Check(watch.ElapsedMilliseconds>=29000,"early heartbeat "+watch.ElapsedMilliseconds+" ms");
                         s.WriteByte(0);
                         Sample("heartbeat "+i);
                     }
