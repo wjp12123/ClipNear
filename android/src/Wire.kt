@@ -1,6 +1,7 @@
 package app.clipnear
 
 import android.content.Context
+import android.net.ConnectivityManager
 import android.net.Network
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
@@ -82,10 +83,18 @@ fun connect(address: String, pin: ByteArray?, net: Network?, onOpen: (Socket) ->
     }
 }
 
+private fun Context.localLinks():List<Pair<String,Int>> {
+    val cm=getSystemService(ConnectivityManager::class.java) ?: return emptyList()
+    val net=cm.activeNetwork ?: return emptyList()
+    return cm.getLinkProperties(net)?.linkAddresses.orEmpty().mapNotNull {
+        if(it.address is Inet4Address) it.address.hostAddress?.let { ip -> ip to it.prefixLength } else null
+    }
+}
+
 fun Context.pair(address:String, invite:Invite?, onOpen:(Socket)->Unit, approve:(String)->Boolean) {
     // Try other local interfaces only before a pairing request has been sent.
     val connection = if (invite==null) connect(address,null,null,onOpen)
-        else invite.hosts.firstNotNullOfOrNull {
+        else invite.orderedHosts(localLinks()).firstNotNullOfOrNull {
             try { connect(it,invite.pin,null,onOpen) } catch (_:IOException) { null }
         } ?: throw IOException()
     connection.use { tls ->

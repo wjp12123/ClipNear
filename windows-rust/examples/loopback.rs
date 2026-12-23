@@ -1,6 +1,14 @@
 // Local test adapter only. Separate binary. No LAN, user state or text injection.
 mod desktop {
+    use std::sync::{mpsc, Mutex};
+    pub static DELAY: Mutex<Option<mpsc::Receiver<()>>> = Mutex::new(None);
     pub fn read() -> Result<String, u8> {
+        let pending = DELAY.lock().unwrap().take();
+        if let Some(rx) = pending {
+            println!("reading");
+            rx.recv_timeout(std::time::Duration::from_secs(4))
+                .map_err(|_| 4u8)?;
+        }
         Ok("测试文 🍏".into())
     }
 }
@@ -28,6 +36,7 @@ fn main() -> io::Result<()> {
         let id = unsafe { GetCurrentThreadId() };
         thread::spawn(move || {
             let mut requested = None;
+            let mut resume = None;
             println!("ready");
             for input in io::stdin().lock().lines().map_while(Result::ok) {
                 match input.as_str() {
@@ -60,6 +69,16 @@ fn main() -> io::Result<()> {
                     }
                     "current" => {
                         println!("{}", requested.as_ref().is_some_and(|p| link.is_current(p)))
+                    }
+                    "hold" => {
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        *desktop::DELAY.lock().unwrap() = Some(rx);
+                        resume = Some(tx);
+                        println!("ok");
+                    }
+                    "release" => {
+                        resume.take().unwrap().send(()).unwrap();
+                        println!("ok");
                     }
                     "allow" | "deny" => {
                         link.set_sharing(input == "allow");

@@ -74,6 +74,22 @@ class Compare {
     static byte[] Hex(string text) {
         return Enumerable.Range(0,text.Length/2).Select(i=>Convert.ToByte(text.Substring(i*2,2),16)).ToArray();
     }
+    static void CancelApprovedPair(){
+        var nonce=new byte[32];
+        using(var rng=RandomNumberGenerator.Create())rng.GetBytes(nonce);
+        Check(Ask("arm")=="ok","begin cancelled pair");
+        using(var pending=Open()){
+            pending.Write(new byte[]{1}.Concat(nonce).ToArray(),0,33);
+            Check(pending.ReadByte()==7,"waiting for confirmation");
+            using(var sha=SHA256.Create()){
+                var code=BitConverter.ToString(sha.ComputeHash(pending.RemoteCertificate.GetRawCertData().Concat(nonce).ToArray()),0,6).Replace("-","");
+                Check(Ask("match "+code)=="ok","approve on PC first");
+            }
+            Check(Ask("cancel")=="ok"&&Ask("arm")=="ok","restart while phone still waiting");
+            Check(Ask("invite").Length>0,"new QR available immediately");
+            Check(Ask("cancel")=="ok","clear replacement");
+        }
+    }
     static void Pair(bool scan=false){
         var nonce=new byte[32];
         using(var rng=RandomNumberGenerator.Create())rng.GetBytes(nonce);
@@ -201,6 +217,15 @@ class Compare {
             Check(Rejected(3,new byte[32]),"unknown phone denied");
             PhonePull(true);
             Pull(primary);
+            using(var pending=Open()){
+                Check(Ask("hold")=="ok","hold desktop read");
+                pending.Write(new byte[]{3}.Concat(token).ToArray(),0,33);
+                Check(Receive()=="reading","desktop read started");
+                Check(Ask("deny")=="ok"&&Ask("allow")=="ok","replace grant");
+                Check(Ask("release")=="ok","release desktop read");
+                Check(pending.ReadByte()==8,"revoked request cannot use a new grant");
+            }
+            PhonePull(true);
             Check(Ask("deny")=="ok","disable desktop pull");
             PhonePull(false);
             Pull(primary);
@@ -303,6 +328,7 @@ class Compare {
         id=Guid.NewGuid().ToString("N");
         try{
             bool reverse=args.Length>2;
+            Start(args[1]);CancelApprovedPair();
             Start(args[0]);Pair();
             Discovery(args[1]);ReverseText();Protocol();Reconnect();
             Start(args[0]);using(var s=Connect())Pull(s);

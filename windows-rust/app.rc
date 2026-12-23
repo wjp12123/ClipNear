@@ -3,7 +3,7 @@
 101 DIALOGEX 0,0,388,212
 STYLE 0x80C800C8
 EXSTYLE 0x00040000
-CAPTION "ClipNear  ·  Rust 0.2.0-rc1"
+CAPTION "ClipNear  ·  Rust 0.2.0-rc2"
 FONT 10,"Microsoft YaHei UI",400,0,134
 BEGIN
  LTEXT "ClipNear    /    手机与电脑", 110, 16, 12, 212, 16
@@ -31,8 +31,8 @@ BEGIN
  BEGIN
   BLOCK "080404B0"
   BEGIN
-   VALUE "FileDescription","ClipNear Rust 0.2.0-rc1"
-   VALUE "FileVersion","0.2.0-rc1"
+   VALUE "FileDescription","ClipNear Rust 0.2.0-rc2"
+   VALUE "FileVersion","0.2.0-rc2"
    VALUE "ProductName","ClipNear Rust"
   END
  END

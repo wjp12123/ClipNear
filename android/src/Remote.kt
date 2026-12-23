@@ -53,23 +53,27 @@ class Remote : Service() {
             }
         }
     }
-    private var fetching=false
+    private val fetches=FetchSlot()
     private fun fetchText() {
-        if (fetching) return feedback("正在取电脑文字")
         if (!unlocked()) return feedback("请先解锁手机")
         val primary=current ?: return feedback("请先连接电脑")
         val net=currentNet ?: return feedback("请先连接电脑")
         val ip=primary.inetAddress?.hostAddress ?: return feedback("连接已断开")
-        val deadline=SystemClock.elapsedRealtime()+6000
+        val request=fetches.begin(SystemClock.elapsedRealtime()) ?: return feedback("正在取电脑文字")
+        val handler=Handler(mainLooper)
+        val timeout=Runnable {
+            if(fetches.cancel(request) && live && unlocked()) feedback("取文超时，请重试")
+        }
+        handler.postDelayed(timeout,FetchSlot.TIMEOUT)
         fun allowed() = live && enabled && current===primary && !primary.isClosed &&
-            currentNet==net && cm.activeNetwork==net && unlocked() && SystemClock.elapsedRealtime()<deadline
-        fetching=true
+            currentNet==net && cm.activeNetwork==net && unlocked() &&
+            fetches.current(request,SystemClock.elapsedRealtime())
         Thread({
             val result=runCatching {
                 if (!allowed()) throw IOException()
                 val creds=credentials()
                 try {
-                    connect(ip,creds.copyOfRange(0,32),net) {}.use { socket ->
+                    connect(ip,creds.copyOfRange(0,32),net) { fetches.attach(request,it) }.use { socket ->
                         if (!allowed()) throw IOException()
                         socket.soTimeout=4000
                         val out=socket.outputStream
@@ -79,10 +83,11 @@ class Remote : Service() {
                     }
                 } finally { creds.fill(0) }
             }
-            Handler(mainLooper).post {
-                fetching=false
-                if (!live) return@post
-                if (!allowed()) return@post feedback("取文已取消，请保持解锁和连接后重试")
+            handler.post {
+                handler.removeCallbacks(timeout)
+                val valid=allowed()
+                if (!fetches.cancel(request) || !live) return@post
+                if (!valid) return@post feedback("取文已取消，请保持解锁和连接后重试")
                 result.fold({ copyDesktop(it) }, {
                     feedback((it as? DesktopDenied)?.message ?: "取文失败，请检查连接和电脑端版本")
                 })
@@ -117,6 +122,10 @@ class Remote : Service() {
     }
     private val screen = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action==Intent.ACTION_SCREEN_OFF) {
+                fetches.cancel()
+                return
+            }
             if (!live || !enabled) return
             checkConnection()
         }
@@ -127,6 +136,7 @@ class Remote : Service() {
         else if (last != 0L && SystemClock.elapsedRealtime() - last > 65000) reconnect()
     }
     private fun reconnect() {
+        fetches.cancel()
         try { current?.close() } catch (_: IOException) {}
         wake.release()
     }
@@ -159,7 +169,10 @@ class Remote : Service() {
         status = "准备连接"
         startForeground(1,notification(status),ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
         cm.registerDefaultNetworkCallback(callback)
-        val filter = IntentFilter(Intent.ACTION_SCREEN_ON).apply { addAction(Intent.ACTION_USER_PRESENT) }
+        val filter = IntentFilter(Intent.ACTION_SCREEN_ON).apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_USER_PRESENT)
+        }
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(screen,filter,RECEIVER_NOT_EXPORTED)
         else @Suppress("DEPRECATION") registerReceiver(screen,filter)
     }
@@ -269,7 +282,11 @@ class Remote : Service() {
                     }
                 } catch (_: Exception) {
                     if (established) update("连接中断，正在重连")
-                } finally { lastReceived=0L; current=null }
+                } finally {
+                    lastReceived=0L
+                    current=null
+                    fetches.cancel()
+                }
                 if (established || wake.availablePermits()>0) break
             }
             if (live && enabled) {

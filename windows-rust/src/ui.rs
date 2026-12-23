@@ -29,7 +29,7 @@ const REPLY: u32 = WM_APP + 5;
 const RESTORE: u32 = WM_APP + 6;
 const TRAY_ACTION: u32 = WM_APP + 7;
 pub const OPEN: u32 = WM_APP + 8;
-pub const TITLE: *const u16 = w!("ClipNear  ·  Rust 0.2.0-rc1");
+pub const TITLE: *const u16 = w!("ClipNear  ·  Rust 0.2.0-rc2");
 static TASKBAR: OnceLock<u32> = OnceLock::new();
 const RUN: *const u16 = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 fn wide(s: &str) -> Vec<u16> {
@@ -318,6 +318,8 @@ impl Panel {
         let sharing = self.link.sharing();
         let (side, tip) = if state.code.is_some() {
             ("两端确认", "逐组核对全部字符。\n若不一致，请拒绝本次配对。")
+        } else if state.confirming {
+            ("等待手机确认", "请在手机上完成确认。\n取消后可以重新扫码。")
         } else if state.paired {
             (
                 if sharing {
@@ -375,6 +377,14 @@ impl Panel {
                 address,
                 "收起到托盘",
                 "解除配对",
+            )
+        } else if state.confirming {
+            (
+                "正在完成配对",
+                "请保持手机和电脑在线。未收到手机确认前，可以取消此次配对。",
+                String::new(),
+                "取消配对",
+                "退出",
             )
         } else if state.waiting {
             (

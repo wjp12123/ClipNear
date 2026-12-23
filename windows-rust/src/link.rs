@@ -119,15 +119,24 @@ impl Peer {
 struct State {
     phone: Option<[u8; 32]>,
     share: bool,
+    grant: u64,
     invite: Option<[u8; 16]>,
     model: Option<String>,
     until: Option<Instant>,
     approval: Option<(String, mpsc::Sender<bool>)>,
-    pairing: bool,
+    pairing: Option<TcpStream>,
     peer: Option<Arc<Peer>>,
     pending: Option<Callback>,
 }
 impl State {
+    fn cancel_pairing(&mut self) {
+        self.until = None;
+        self.invite = None;
+        self.approval = None;
+        if let Some(socket) = self.pairing.take() {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+    }
     fn stop(&mut self) {
         self.model = None;
         if let Some(p) = self.peer.take() {
@@ -148,6 +157,7 @@ pub struct View {
     pub online: bool,
     pub paired: bool,
     pub waiting: bool,
+    pub confirming: bool,
     pub code: Option<String>,
     pub model: Option<String>,
 }
@@ -233,6 +243,7 @@ impl Link {
         View {
             online: st.peer.is_some(),
             model: st.model.clone(),
+            confirming: st.pairing.is_some(),
             paired: st.phone.is_some(),
             waiting: st.until.is_some_and(|t| t > Instant::now()),
             code: st.approval.as_ref().map(|(c, _)| c.clone()),
@@ -240,7 +251,7 @@ impl Link {
     }
     pub fn invitation(&self, hosts: &str) -> Option<String> {
         let st = self.state.lock().unwrap();
-        if hosts.is_empty() || st.pairing || st.until? <= Instant::now() {
+        if hosts.is_empty() || st.pairing.is_some() || st.until? <= Instant::now() {
             return None;
         }
         let hex = |b: &[u8]| b.iter().map(|v| format!("{v:02x}")).collect::<String>();
@@ -253,14 +264,10 @@ impl Link {
     }
     pub fn arm(&self, on: bool) {
         let mut st = self.state.lock().unwrap();
-        st.invite = if on {
-            random().ok().map(|v| v[..16].try_into().unwrap())
-        } else {
-            None
-        };
-        st.until = on.then(|| Instant::now() + Duration::from_secs(120));
-        if !on {
-            st.approval = None;
+        st.cancel_pairing();
+        if on && st.phone.is_none() {
+            st.invite = random().ok().map(|v| v[..16].try_into().unwrap());
+            st.until = Some(Instant::now() + Duration::from_secs(120));
         }
     }
     pub fn answer(&self, ok: bool) {
@@ -269,7 +276,7 @@ impl Link {
             let _ = tx.send(ok && st.until.is_some_and(|t| t > Instant::now()));
         }
         if !ok {
-            st.until = None
+            st.cancel_pairing();
         }
     }
     pub fn forget(&self) -> io::Result<()> {
@@ -289,8 +296,9 @@ impl Link {
     pub fn set_sharing(&self, allow: bool) {
         let mut st = self.state.lock().unwrap();
         st.share = allow && st.phone.is_some();
+        st.grant = st.grant.wrapping_add(1);
     }
-    fn send_desktop(&self, s: &mut Tls, peer: &Arc<Peer>) -> io::Result<()> {
+    fn send_desktop(&self, s: &mut Tls, peer: &Arc<Peer>, grant: u64) -> io::Result<()> {
         let started = Instant::now();
         let value = match crate::desktop::read() {
             Err(code) => return s.write_all(&[code]),
@@ -307,7 +315,10 @@ impl Link {
         }
         let allowed = {
             let st = self.state.lock().unwrap();
-            st.share && st.current(peer) && started.elapsed() < Duration::from_secs(4)
+            st.share
+                && st.grant == grant
+                && st.current(peer)
+                && started.elapsed() < Duration::from_secs(4)
         };
         if !allowed {
             return s.write_all(&[8]);
@@ -353,20 +364,20 @@ impl Link {
             };
             let deadline = {
                 let mut st = self.state.lock().unwrap();
-                if st.pairing || st.phone.is_some() || (kind == 4 && invite != st.invite) {
+                if st.pairing.is_some() || st.phone.is_some() || (kind == 4 && invite != st.invite)
+                {
                     return Err(error());
                 }
                 let end = st.until.filter(|t| *t > Instant::now()).ok_or_else(error)?;
+                st.pairing = Some(s.sock.try_clone()?);
                 st.invite = None;
-                st.pairing = true;
                 end
             };
             let result = self.pair(&mut s, &data, deadline);
             let mut st = self.state.lock().unwrap();
-            st.pairing = false;
-            st.approval = None;
+            // A cancelled worker must not clear a newer invitation.
             if st.until == Some(deadline) {
-                st.until = None
+                st.cancel_pairing();
             }
             drop(st);
             (self.changed)();
@@ -402,6 +413,7 @@ impl Link {
             }
             if kind == 3 {
                 // A one-shot pull must never replace or cancel the primary session.
+                let grant = st.grant;
                 let source = s.sock.peer_addr()?.ip();
                 let active = st
                     .peer
@@ -409,7 +421,7 @@ impl Link {
                     .filter(|p| st.share && p.socket.peer_addr().is_ok_and(|a| a.ip() == source));
                 drop(st);
                 return match active {
-                    Some(p) => self.send_desktop(&mut s, &p),
+                    Some(p) => self.send_desktop(&mut s, &p, grant),
                     None => s.write_all(&[8]),
                 };
             }
@@ -465,6 +477,7 @@ impl Link {
         let digest = hash(&token[..])?;
         save(&self.dir.join("phone.bin"), &digest)?;
         st.phone = Some(digest);
+        st.pairing = None;
         st.until = None;
         drop(st);
         s.write_all(&[5])

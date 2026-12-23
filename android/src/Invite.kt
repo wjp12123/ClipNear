@@ -10,7 +10,16 @@ fun privateIp(address: String): Boolean {
         a[0] == 172 && a[1] in 16..31 || a[0] == 169 && a[1] == 254)
 }
 
-class Invite(val hosts:List<String>,val id:ByteArray,val pin:ByteArray)
+class Invite(val hosts:List<String>,val id:ByteArray,val pin:ByteArray) {
+    fun orderedHosts(links:List<Pair<String,Int>>):List<String> {
+        fun ipv4(ip:String)=ip.split('.').fold(0){ value,part -> (value shl 8) or part.toInt() }
+        return hosts.distinct().sortedByDescending { host ->
+            links.any { (ip,bits) ->
+                bits in 1..32 && ((ipv4(ip) xor ipv4(host)) ushr (32-bits))==0
+            }
+        }
+    }
+}
 
 fun parseInvite(text:String):Invite? {
     if (text.length>160) return null

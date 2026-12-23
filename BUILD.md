@@ -1,6 +1,6 @@
 # 构建说明
 
-新版 Windows x64 客户端见 [Rust 构建与对照测试](windows-rust/README.md)。以下脚本构建安卓 v0.2.0-rc1 及 C# 回退版 ClipNear-CSharp.exe。
+新版 Windows x64 客户端见 [Rust 构建与对照测试](windows-rust/README.md)。以下脚本构建安卓 v0.2.0-rc2 及 C# 回退版 ClipNear-CSharp.exe。
 
 ## 安卓与 C# 回退版
 
@@ -32,6 +32,8 @@ kotlinc android/src/RetryPlan.kt tests/RetryPlanTest.kt -include-runtime -d "$lo
 java -jar "$local/retry-test.jar"
 kotlinc android/src/Invite.kt tests/InviteTest.kt -include-runtime -d "$local/invite-test.jar"
 java -jar "$local/invite-test.jar"
+kotlinc android/src/FetchSlot.kt tests/FetchSlotTest.kt -include-runtime -d "$local/fetch-test.jar"
+java -jar "$local/fetch-test.jar"
 kotlinc android/src/DesktopText.kt tests/DesktopTextTest.kt -include-runtime -d "$local/text-test.jar"
 java -jar "$local/text-test.jar"
 ```

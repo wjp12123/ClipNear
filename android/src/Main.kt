@@ -45,7 +45,7 @@ class Main : Activity() {
     private lateinit var note:TextView
     private lateinit var scan:Button
     private var pendingInvite:Invite?=null
-    @Volatile private var destroyed=false
+    @Volatile private var cancelled=false
     private lateinit var address:EditText
     private lateinit var primary:Button
     private lateinit var retry:Button
@@ -109,6 +109,9 @@ class Main : Activity() {
         card.place(fetch,12,51)
         primary=button("") {
             when {
+                busy -> {
+                    if(confirm==null) cancelPair()
+                }
                 !paired -> begin()
                 enabled -> {
                     prefs.edit().putBoolean("enabled",false).apply()
@@ -167,10 +170,13 @@ class Main : Activity() {
         if (enabled && Settings.canDrawOverlays(this)) Remote.start(this)
         render()
     }
-    override fun onDestroy() {
-        destroyed=true
-        confirm?.dismiss()
+    private fun cancelPair() {
+        cancelled=true
         try { pairingSocket?.close() } catch (_: java.io.IOException) {}
+    }
+    override fun onDestroy() {
+        cancelPair()
+        confirm?.dismiss()
         unregisterReceiver(changes)
         super.onDestroy()
     }
@@ -205,8 +211,8 @@ class Main : Activity() {
         retry.visibility=if(enabled && allowed && !online && !Remote.invalid) View.VISIBLE else View.GONE
         permission.visibility=if(allowed) View.GONE else View.VISIBLE
         forget.visibility=if(paired) View.VISIBLE else View.GONE
-        primary.text=when { busy->"请在两端核对配对码"; !paired->"使用地址配对"; enabled->"暂停远程粘贴"; else->"启用远程粘贴" }
-        primary.isEnabled=!busy && (enabled || allowed)
+        primary.text=when { busy && confirm==null->"取消连接"; busy->"正在确认配对"; !paired->"使用地址配对"; enabled->"暂停远程粘贴"; else->"启用远程粘贴" }
+        primary.isEnabled=if(busy) confirm==null else enabled || allowed
         primary.alpha=if(primary.isEnabled) 1f else .45f
         address.isEnabled=!busy
     }
@@ -241,31 +247,37 @@ class Main : Activity() {
         }
         getSystemService(InputMethodManager::class.java)?.hideSoftInputFromWindow(address.windowToken,0)
         val ip=address.text.toString().trim()
+        cancelled=false
         busy=true; render()
         Thread {
             val success=try {
-                pair(ip,invite,{pairingSocket=it; if(destroyed) it.close()}) { code ->
+                pair(ip,invite,{
+                    pairingSocket=it
+                    if(cancelled) throw java.util.concurrent.CancellationException()
+                }) { code ->
                     val wait=CountDownLatch(1)
                     var accepted=false
                     runOnUiThread {
-                        if(isDestroyed || isFinishing) { wait.countDown();return@runOnUiThread }
+                        if(cancelled || isDestroyed || isFinishing) { wait.countDown();return@runOnUiThread }
                         confirm=AlertDialog.Builder(this).setTitle("核对电脑配对码")
                             .setMessage(code+"\n\n请核对全部字符。仅当电脑也显示相同配对码时，两端分别确认。")
                             .setPositiveButton("一致，配对") { _,_-> accepted=true }
                             .setNegativeButton("拒绝",null)
                             .setOnDismissListener { wait.countDown() }.show()
+                        render()
                     }
-                    wait.await(85,TimeUnit.SECONDS) && accepted && !destroyed
+                    wait.await(85,TimeUnit.SECONDS) && accepted && !cancelled
                 }
                 true
             } catch (_:Exception) { false } finally { pairingSocket=null }
             runOnUiThread {
                 if(isDestroyed || isFinishing) return@runOnUiThread
                 confirm?.dismiss()
+                confirm=null
                 busy=false
                 if(success) Remote.start(this)
                 render()
-                if(!success) {
+                if(!success && !cancelled) {
                     note.text="配对未完成。请在电脑重新开启配对，扫描新码或手动输入地址。"
                 }
             }
