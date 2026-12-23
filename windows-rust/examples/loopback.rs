@@ -1,4 +1,9 @@
 // Local test adapter only. Separate binary. No LAN, user state or text injection.
+mod desktop {
+    pub fn read() -> Result<String, u8> {
+        Ok("测试文 🍏".into())
+    }
+}
 #[path = "../src/identity.rs"]
 mod identity;
 #[path = "../src/link.rs"]
@@ -46,6 +51,10 @@ fn main() -> io::Result<()> {
                     }
                     "current" => {
                         println!("{}", requested.as_ref().is_some_and(|p| link.is_current(p)))
+                    }
+                    "allow" | "deny" => {
+                        link.set_sharing(input == "allow");
+                        println!("ok")
                     }
                     "probe" => {
                         link.probe();

@@ -111,6 +111,7 @@ impl Peer {
 #[derive(Default)]
 struct State {
     phone: Option<[u8; 32]>,
+    share: bool,
     until: Option<Instant>,
     approval: Option<(String, mpsc::Sender<bool>)>,
     pairing: bool,
@@ -245,11 +246,45 @@ impl Link {
         let mut st = self.state.lock().unwrap();
         fs::remove_file(self.dir.join("phone.bin"))?;
         st.phone = None;
+        st.share = false;
         st.until = None;
         st.stop();
         drop(st);
         (self.changed)();
         Ok(())
+    }
+    pub fn sharing(&self) -> bool {
+        self.state.lock().unwrap().share
+    }
+    pub fn set_sharing(&self, allow: bool) {
+        let mut st = self.state.lock().unwrap();
+        st.share = allow && st.phone.is_some();
+    }
+    fn send_desktop(&self, s: &mut Tls, peer: &Arc<Peer>) -> io::Result<()> {
+        let started = Instant::now();
+        let value = match crate::desktop::read() {
+            Err(code) => return s.write_all(&[code]),
+            Ok(value) => Zeroizing::new(value),
+        };
+        if value.is_empty() {
+            return s.write_all(&[3]);
+        }
+        if value.len() > 16384 {
+            return s.write_all(&[6]);
+        }
+        if !valid(&value) {
+            return s.write_all(&[7]);
+        }
+        let allowed = {
+            let st = self.state.lock().unwrap();
+            st.share && st.current(peer) && started.elapsed() < Duration::from_secs(4)
+        };
+        if !allowed {
+            return s.write_all(&[8]);
+        }
+        s.write_all(&[1])?;
+        s.write_all(&(value.len() as u16).to_be_bytes())?;
+        s.write_all(value.as_bytes())
     }
     pub fn probe(&self) {
         let st = self.state.lock().unwrap();
@@ -301,7 +336,7 @@ impl Link {
             (self.changed)();
             return result;
         }
-        if kind != 2 {
+        if !matches!(kind, 2 | 3) {
             return Err(error());
         }
         let digest = hash(&data[..])?;
@@ -313,6 +348,19 @@ impl Link {
             let mut st = self.state.lock().unwrap();
             if !st.phone.is_some_and(|v| bool::from(v.ct_eq(&digest))) {
                 return Err(error());
+            }
+            if kind == 3 {
+                // A one-shot pull must never replace or cancel the primary session.
+                let source = s.sock.peer_addr()?.ip();
+                let active = st
+                    .peer
+                    .clone()
+                    .filter(|p| st.share && p.socket.peer_addr().is_ok_and(|a| a.ip() == source));
+                drop(st);
+                return match active {
+                    Some(p) => self.send_desktop(&mut s, &p),
+                    None => s.write_all(&[8]),
+                };
             }
             st.stop();
             st.peer = Some(peer.clone());

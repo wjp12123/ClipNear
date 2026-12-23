@@ -150,6 +150,30 @@ class Compare {
             throw new Exception("Discovery did not recover");
         }
     }
+    static void PhonePull(bool allowed){
+        using(var s=Open()){
+            s.Write(new byte[]{3}.Concat(token).ToArray(),0,33);
+            if(!allowed){Check(s.ReadByte()==8,"desktop pull denied");return;}
+            foreach(var b in frame)Check(s.ReadByte()==b,"desktop pull frame");
+        }
+    }
+    static void ReverseText(){
+        using(var primary=Connect()){
+            PhonePull(false);
+            Check(Ask("allow")=="ok","enable desktop pull");
+            Check(Rejected(3,new byte[32]),"unknown phone denied");
+            PhonePull(true);
+            Pull(primary);
+            Check(Ask("deny")=="ok","disable desktop pull");
+            PhonePull(false);
+            Pull(primary);
+            Check(Ask("allow")=="ok","enable before disconnect");
+        }
+        WaitState("paired");
+        PhonePull(false);
+        Check(Ask("deny")=="ok","reset sharing");
+        Console.WriteLine("PASS desktop pull, opt-in, revocation, offline and unchanged primary link");
+    }
     static void Protocol(){
         WaitState("paired");
         using(var s=Connect()){
@@ -243,7 +267,7 @@ class Compare {
         try{
             bool reverse=args.Length>2;
             Start(args[0]);Pair();
-            Discovery(args[1]);Protocol();Reconnect();
+            Discovery(args[1]);ReverseText();Protocol();Reconnect();
             Start(args[0]);using(var s=Connect())Pull(s);
             Console.WriteLine("PASS C# -> Rust -> C#");
             Start(args[reverse?0:1]);Benchmark();

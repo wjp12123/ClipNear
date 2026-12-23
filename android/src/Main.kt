@@ -46,6 +46,7 @@ class Main : Activity() {
     private lateinit var address:EditText
     private lateinit var primary:Button
     private lateinit var retry:Button
+    private lateinit var fetch:Button
     private lateinit var permission:Button
     private lateinit var forget:Button
     private lateinit var heading:TextView
@@ -99,6 +100,8 @@ class Main : Activity() {
             retry.postDelayed({ retry.isEnabled=true },2000)
         }
         card.place(retry,12,51)
+        fetch=button("取电脑文字并覆盖手机剪贴板") { Remote.fetch(this) }
+        card.place(fetch,12,51)
         primary=button("",true) {
             when {
                 !paired -> begin()
@@ -162,11 +165,12 @@ class Main : Activity() {
             !enabled->"地址有变化时，可在这里更新电脑地址。"
             !allowed->"请允许 ClipNear 显示悬浮窗，返回后将自动尝试连接。"
             !online->"请确认电脑端已运行，两端连接同一局域网。换网后会自动查找已配对的电脑。"
-            else->"复制一行文字，在电脑输入框按下快捷键。配对电脑可请求读取，请只连接自己的电脑。"
+            else->"手机复制后，在电脑按快捷键粘贴。反向取文请先在电脑托盘授权，可将「取电脑文字」添加到控制中心。"
         }
         // Discovery can update the saved IP while the address field is hidden.
         if (paired && !enabled && address.visibility==View.GONE) address.setText(prefs.getString("ip",""))
         address.visibility=if(enabled) View.GONE else View.VISIBLE
+        fetch.visibility=if(enabled && allowed && online) View.VISIBLE else View.GONE
         retry.visibility=if(enabled && allowed && !online) View.VISIBLE else View.GONE
         permission.visibility=if(allowed) View.GONE else View.VISIBLE
         forget.visibility=if(paired) View.VISIBLE else View.GONE

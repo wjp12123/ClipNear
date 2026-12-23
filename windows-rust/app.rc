@@ -3,7 +3,7 @@
 101 DIALOGEX 0,0,270,193
 STYLE 0x80C800C8
 EXSTYLE 0x00040000
-CAPTION "ClipNear  ·  Rust 0.1.4-rc1"
+CAPTION "ClipNear  ·  Rust 0.2.0-dev"
 FONT 10,"Microsoft YaHei UI",400,0,134
 BEGIN
  LTEXT "ClipNear   /   Android  →  Windows", 110, 14, 12, 243, 14
@@ -16,16 +16,16 @@ BEGIN
  LTEXT "仅在按快捷键时读取。关闭窗口可收起到托盘。", 116, 14, 160, 242, 25
 END
 1 VERSIONINFO
-FILEVERSION 0,1,4,0
-PRODUCTVERSION 0,1,4,0
+FILEVERSION 0,2,0,0
+PRODUCTVERSION 0,2,0,0
 FILETYPE 1
 BEGIN
  BLOCK "StringFileInfo"
  BEGIN
   BLOCK "080404B0"
   BEGIN
-   VALUE "FileDescription","ClipNear Rust 0.1.4-rc1"
-   VALUE "FileVersion","0.1.4-rc1"
+   VALUE "FileDescription","ClipNear Rust 0.2.0-dev"
+   VALUE "FileVersion","0.2.0-dev"
    VALUE "ProductName","ClipNear Rust"
   END
  END

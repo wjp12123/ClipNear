@@ -28,7 +28,7 @@ const REPLY: u32 = WM_APP + 5;
 const RESTORE: u32 = WM_APP + 6;
 const TRAY_ACTION: u32 = WM_APP + 7;
 pub const OPEN: u32 = WM_APP + 8;
-pub const TITLE: *const u16 = w!("ClipNear  ·  Rust 0.1.4-rc1");
+pub const TITLE: *const u16 = w!("ClipNear  ·  Rust 0.2.0-dev");
 static TASKBAR: OnceLock<u32> = OnceLock::new();
 const RUN: *const u16 = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 fn wide(s: &str) -> Vec<u16> {
@@ -354,6 +354,14 @@ impl Panel {
                 2,
                 w!("登录 Windows 后自动启动"),
             );
+            if self.link.view().paired {
+                AppendMenuW(
+                    menu,
+                    if self.link.sharing() { MF_CHECKED } else { 0 },
+                    4,
+                    w!("本次运行允许手机取电脑文字"),
+                );
+            }
             AppendMenuW(menu, 0, 3, w!("退出"));
             let mut pt = POINT::default();
             GetCursorPos(&mut pt);
@@ -437,6 +445,13 @@ pub fn run(
                             }
                         }
                         3 => break,
+                        4 => {
+                            if link.sharing() {
+                                link.set_sharing(false);
+                            } else if MessageBoxW(h,w!("允许已配对手机在电脑解锁时请求当前剪贴板文字？可能包含密码等隐私内容。仅在本次运行有效，可随时从托盘关闭。"),w!("ClipNear · 允许手机取文"),MB_YESNO|MB_DEFBUTTON2|MB_ICONWARNING)==IDYES {
+                                link.set_sharing(true);
+                            }
+                        }
                         _ => {}
                     },
                     _ => {}

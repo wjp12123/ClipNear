@@ -1,4 +1,5 @@
 #![windows_subsystem = "windows"]
+mod desktop;
 mod identity;
 mod link;
 mod ui;

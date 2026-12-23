@@ -13,7 +13,7 @@ import android.widget.TextView
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
-private fun Context.unlocked() = getSystemService(PowerManager::class.java)!!.isInteractive &&
+internal fun Context.unlocked() = getSystemService(PowerManager::class.java)!!.isInteractive &&
     !getSystemService(KeyguardManager::class.java)!!.isKeyguardLocked
 
 private fun failure(code: Int) = byteArrayOf(code.toByte())

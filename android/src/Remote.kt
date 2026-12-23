@@ -25,6 +25,16 @@ class Remote : Service() {
         const val CONNECTED = "电脑已连接"
         private const val RETRY = "app.clipnear.RETRY"
         private const val STOP = "app.clipnear.STOP"
+        // Only accessed on the main thread by the activity, tile and service lifecycle.
+        private var active: Remote? = null
+        fun fetch(ctx: Context) {
+            val service=active
+            if (service==null || !ctx.enabled || status!=CONNECTED) {
+                ctx.feedback("请先启用 ClipNear 并连接电脑")
+                return
+            }
+            service.fetchText()
+        }
         @Volatile var status = "未运行"
         fun start(ctx: Context, retry: Boolean = false) {
             val intent=Intent(ctx,Remote::class.java)
@@ -32,6 +42,42 @@ class Remote : Service() {
             try { ctx.startForegroundService(intent) }
             catch (_: RuntimeException) { status = "系统拒绝启动，请打开应用重试" }
         }
+    }
+    private var fetching=false
+    private fun fetchText() {
+        if (fetching) return feedback("正在取电脑文字")
+        if (!unlocked()) return feedback("请先解锁手机")
+        val primary=current ?: return feedback("请先连接电脑")
+        val net=currentNet ?: return feedback("请先连接电脑")
+        val ip=primary.inetAddress?.hostAddress ?: return feedback("连接已断开")
+        val deadline=SystemClock.elapsedRealtime()+6000
+        fun allowed() = live && enabled && current===primary && !primary.isClosed &&
+            currentNet==net && cm.activeNetwork==net && unlocked() && SystemClock.elapsedRealtime()<deadline
+        fetching=true
+        Thread({
+            val result=runCatching {
+                if (!allowed()) throw IOException()
+                val creds=credentials()
+                try {
+                    connect(ip,creds.copyOfRange(0,32),net) {}.use { socket ->
+                        if (!allowed()) throw IOException()
+                        socket.soTimeout=4000
+                        val out=socket.outputStream
+                        out.write(3)
+                        out.write(creds,32,32)
+                        readDesktop(java.io.DataInputStream(socket.inputStream))
+                    }
+                } finally { creds.fill(0) }
+            }
+            Handler(mainLooper).post {
+                fetching=false
+                if (!live) return@post
+                if (!allowed()) return@post feedback("取文已取消，请保持解锁和连接后重试")
+                result.fold({ copyDesktop(it) }, {
+                    feedback((it as? DesktopDenied)?.message ?: "取文失败，请检查连接和电脑端版本")
+                })
+            }
+        },"clipnear-fetch").start()
     }
     private val wake = Semaphore(0)
     private val cm by lazy { getSystemService(ConnectivityManager::class.java)!! }
@@ -94,6 +140,7 @@ class Remote : Service() {
     }
     override fun onCreate() {
         super.onCreate()
+        active=this
         val nm = getSystemService(NotificationManager::class.java)!!
         nm.createNotificationChannel(NotificationChannel(CHANNEL,"远程粘贴",NotificationManager.IMPORTANCE_LOW))
         status = "准备连接"
@@ -114,6 +161,7 @@ class Remote : Service() {
         return START_STICKY
     }
     override fun onDestroy() {
+        active=null
         live=false
         unregisterReceiver(screen)
         cm.unregisterNetworkCallback(callback)
