@@ -148,6 +148,8 @@ class Main : Activity() {
             !enabled->"地址有变化时，可在这里更新电脑地址。"
             else->"复制一行文字，在电脑输入框按下快捷键。配对电脑可请求读取，请只连接自己的电脑。"
         }
+        // Discovery can update the saved IP while the address field is hidden.
+        if (paired && !enabled && address.visibility==View.GONE) address.setText(prefs.getString("ip",""))
         address.visibility=if(enabled) View.GONE else View.VISIBLE
         permission.visibility=if(allowed) View.GONE else View.VISIBLE
         forget.visibility=if(paired) View.VISIBLE else View.GONE
