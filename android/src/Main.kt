@@ -130,7 +130,7 @@ class Main : Activity() {
     }
     override fun onResume() {
         super.onResume()
-        if (enabled && !Remote.running && Settings.canDrawOverlays(this)) Remote.start(this)
+        if (enabled && Settings.canDrawOverlays(this)) Remote.start(this)
         render()
     }
     override fun onDestroy() {

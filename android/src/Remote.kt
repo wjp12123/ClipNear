@@ -24,7 +24,6 @@ class Remote : Service() {
         private const val CHANNEL = "link"
         private const val STOP = "app.clipnear.STOP"
         @Volatile var status = "未运行"
-        @Volatile var running = false
         fun start(ctx: Context) {
             try { ctx.startForegroundService(Intent(ctx,Remote::class.java)) }
             catch (_: RuntimeException) { status = "系统拒绝启动，请打开应用重试" }
@@ -57,10 +56,13 @@ class Remote : Service() {
     private val screen = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             if (!live || !enabled) return
-            val last = lastReceived
-            if (current == null) wake.release()
-            else if (last != 0L && SystemClock.elapsedRealtime() - last > 65000) reconnect()
+            checkConnection()
         }
+    }
+    private fun checkConnection() {
+        val last = lastReceived
+        if (current == null) wake.release()
+        else if (last != 0L && SystemClock.elapsedRealtime() - last > 65000) reconnect()
     }
     private fun reconnect() {
         try { current?.close() } catch (_: IOException) {}
@@ -94,19 +96,17 @@ class Remote : Service() {
         val filter = IntentFilter(Intent.ACTION_SCREEN_ON).apply { addAction(Intent.ACTION_USER_PRESENT) }
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(screen,filter,RECEIVER_NOT_EXPORTED)
         else @Suppress("DEPRECATION") registerReceiver(screen,filter)
-        running=true
     }
     override fun onStartCommand(intent: Intent?, flags: Int,startId: Int): Int {
         if (intent?.action == STOP) prefs.edit().putBoolean("enabled",false).apply()
         if (!enabled || !Settings.canDrawOverlays(this)) { stopSelf(); return START_NOT_STICKY }
-        if (worker==null) {
+        if (worker?.isAlive != true) {
             worker=Thread({ runLink() },"clipnear-link").apply { start() }
-        } else if (current==null) wake.release()
+        } else checkConnection()
         return START_STICKY
     }
     override fun onDestroy() {
         live=false
-        running=false
         unregisterReceiver(screen)
         cm.unregisterNetworkCallback(callback)
         reconnect()
