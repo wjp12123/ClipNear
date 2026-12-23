@@ -105,10 +105,29 @@ class Compare {
         Send("read");Check(s.ReadByte()==1,"pull");
         s.Write(frame,0,frame.Length);Check(Receive()=="text","UTF-8");
     }
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern IntPtr FindWindowEx(IntPtr parent,IntPtr after,string cls,string title);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h,out uint pid);
+    [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h,uint msg,IntPtr wp,IntPtr lp);
+    static void Resume(int reason){
+        // Only the hidden test dialog, never broadcast to the desktop.
+        var h=IntPtr.Zero;
+        while((h=FindWindowEx(IntPtr.Zero,h,"#32770",null))!=IntPtr.Zero){
+            uint pid;
+            GetWindowThreadProcessId(h,out pid);
+            if(pid!=server.Id)continue;
+            Check(PostMessage(h,0x218,(IntPtr)reason,IntPtr.Zero),"WM_POWERBROADCAST");
+            return;
+        }
+        throw new Exception("Missing test dialog");
+    }
     static void Protocol(){
         WaitState("paired");
         using(var s=Connect()){
-            Check(Ask("probe")=="ok"&&s.ReadByte()==0,"wake probe");
+            Resume(18); // PBT_APMRESUMEAUTOMATIC
+            Check(s.ReadByte()==0,"automatic resume probe");
+            s.WriteByte(0);
+            Resume(7); // PBT_APMRESUMESUSPEND
+            Check(s.ReadByte()==0,"interactive resume probe");
             Send("read");Check(Ask("read")=="busy","concurrent pull");
             s.WriteByte(0);Check(s.ReadByte()==1,"pending pull");
             s.Write(frame,0,3);s.Write(frame,3,payload.Length);Check(Receive()=="text","fragmented UTF-8");
