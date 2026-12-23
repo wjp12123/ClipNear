@@ -28,7 +28,7 @@ const REPLY: u32 = WM_APP + 5;
 const RESTORE: u32 = WM_APP + 6;
 const TRAY_ACTION: u32 = WM_APP + 7;
 pub const OPEN: u32 = WM_APP + 8;
-pub const TITLE: *const u16 = w!("ClipNear  ·  Rust 0.1.3");
+pub const TITLE: *const u16 = w!("ClipNear  ·  Rust 0.1.4-rc1");
 static TASKBAR: OnceLock<u32> = OnceLock::new();
 const RUN: *const u16 = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 fn wide(s: &str) -> Vec<u16> {
@@ -294,7 +294,7 @@ impl Panel {
         } else if state.paired {
             (
                 "等待手机自动重连",
-                "检查手机和电脑是否连接同一局域网，手机是否启用了远程粘贴。",
+                "请确认两端在同一局域网。打开手机端，检查远程粘贴是否启用，或点「立即重试」。",
                 address,
                 "收起到托盘",
                 "解除配对",
@@ -341,6 +341,7 @@ impl Panel {
             ShowWindow(self.h, SW_RESTORE);
             SetForegroundWindow(self.h);
         }
+        self.link.probe();
         self.refresh(false);
     }
     fn menu(&self) -> i32 {

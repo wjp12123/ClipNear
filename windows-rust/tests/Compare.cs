@@ -120,6 +120,36 @@ class Compare {
         }
         throw new Exception("Missing test dialog");
     }
+    [DllImport("kernel32.dll")] static extern bool SetHandleInformation(IntPtr handle,uint mask,uint flags);
+    static void Discovery(string exe){
+        var endpoint=new IPEndPoint(IPAddress.Loopback,45673);
+        using(var occupied=new UdpClient(endpoint)){
+            // Redirected child processes must not inherit the conflicting socket.
+            Check(SetHandleInformation(occupied.Client.Handle,1,0),"non-inheritable UDP handle");
+            Start(exe);
+            WaitState("paired");
+            using(var s=Connect())Pull(s);
+            WaitState("paired");
+        }
+        using(var client=new UdpClient(AddressFamily.InterNetwork)){
+            var data=Encoding.ASCII.GetBytes("ClipNear/1?");
+            var watch=Stopwatch.StartNew();
+            do {
+                client.Send(data,data.Length,endpoint);
+                if(!client.Client.Poll(250000,SelectMode.SelectRead))continue;
+                IPEndPoint from=null;
+                byte[] reply;
+                try{reply=client.Receive(ref from);}
+                catch(SocketException e) when(e.SocketErrorCode==SocketError.ConnectionReset){
+                    Thread.Sleep(100);continue;
+                }
+                Check(endpoint.Equals(from)&&Encoding.ASCII.GetString(reply)=="ClipNear/1!","discovery response");
+                Console.WriteLine("PASS discovery recovered after UDP port conflict");
+                return;
+            } while(watch.ElapsedMilliseconds<6000);
+            throw new Exception("Discovery did not recover");
+        }
+    }
     static void Protocol(){
         WaitState("paired");
         using(var s=Connect()){
@@ -213,7 +243,7 @@ class Compare {
         try{
             bool reverse=args.Length>2;
             Start(args[0]);Pair();
-            Start(args[1]);Protocol();Reconnect();
+            Discovery(args[1]);Protocol();Reconnect();
             Start(args[0]);using(var s=Connect())Pull(s);
             Console.WriteLine("PASS C# -> Rust -> C#");
             Start(args[reverse?0:1]);Benchmark();

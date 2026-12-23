@@ -174,27 +174,21 @@ impl Link {
             changed: Box::new(changed),
             slots: AtomicUsize::new(0),
         });
-        if !address.is_loopback() {
-            if let Ok(udp) = UdpSocket::bind((address, port)) {
-                let server = link.clone();
-                thread::spawn(move || {
-                    let mut buf = [0; 128];
-                    loop {
-                        match udp.recv_from(&mut buf) {
-                            Ok((n, from))
-                                if &buf[..n] == b"ClipNear/1?"
-                                    && local(from.ip())
-                                    && server.view().paired =>
-                            {
-                                let _ = udp.send_to(b"ClipNear/1!", from);
-                            }
-                            Ok(_) => {}
-                            Err(_) => thread::sleep(Duration::from_millis(500)),
+        // TCP stays available even if discovery is temporarily unable to bind.
+        let server = link.clone();
+        thread::spawn(move || {
+            let mut buf = [0; 128];
+            loop {
+                if let Ok(udp) = UdpSocket::bind((address, port)) {
+                    while let Ok((n, from)) = udp.recv_from(&mut buf) {
+                        if &buf[..n] == b"ClipNear/1?" && local(from.ip()) && server.view().paired {
+                            let _ = udp.send_to(b"ClipNear/1!", from);
                         }
                     }
-                });
+                }
+                thread::sleep(Duration::from_secs(2));
             }
-        }
+        });
         let server = link.clone();
         thread::spawn(move || {
             for socket in listener.incoming() {

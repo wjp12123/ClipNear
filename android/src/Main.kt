@@ -45,6 +45,7 @@ class Main : Activity() {
     private lateinit var note:TextView
     private lateinit var address:EditText
     private lateinit var primary:Button
+    private lateinit var retry:Button
     private lateinit var permission:Button
     private lateinit var forget:Button
     private lateinit var heading:TextView
@@ -72,7 +73,7 @@ class Main : Activity() {
             }
         }
         body.place(label("ClipNear",29,ink,true))
-        body.place(label("手机 → Windows   /   远程文本粘贴",14,subtle),2)
+        body.place(label("手机 → Windows   /   ${packageManager.getPackageInfo(packageName,0).versionName}",14,subtle),2)
         val card=LinearLayout(this).apply {
             orientation=LinearLayout.VERTICAL; background=shape(Color.WHITE,21)
             setPadding(dp(19),dp(18),dp(19),dp(19))
@@ -92,6 +93,12 @@ class Main : Activity() {
             startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,Uri.parse("package:$packageName")))
         }
         card.place(permission,12,49)
+        retry=button("立即重试",true) {
+            Remote.start(this,retry=true)
+            retry.isEnabled=false
+            retry.postDelayed({ retry.isEnabled=true },2000)
+        }
+        card.place(retry,12,51)
         primary=button("",true) {
             when {
                 !paired -> begin()
@@ -142,15 +149,25 @@ class Main : Activity() {
     private fun render() {
         val allowed=Settings.canDrawOverlays(this)
         state.text="●  "+when { busy->"正在配对"; !paired->"尚未配对"; !enabled->"已暂停"; !allowed->"缺少悬浮窗权限"; else->Remote.status }
-        heading.text=when { !paired->"连接你的电脑"; enabled->"Ctrl + Alt + V"; else->"恢复远程粘贴" }
+        val online=Remote.status==Remote.CONNECTED
+        heading.text=when {
+            !paired->"连接你的电脑"
+            !enabled->"恢复远程粘贴"
+            !allowed->"需要悬浮窗权限"
+            online->"Ctrl + Alt + V"
+            else->"正在连接电脑"
+        }
         note.text=when {
-            !paired->"连接相同 Wi-Fi，在电脑端点击「开始配对」，输入电脑上显示的地址。"
+            !paired->"连接同一局域网，在电脑端点击「开始配对」，输入电脑上显示的地址。"
             !enabled->"地址有变化时，可在这里更新电脑地址。"
+            !allowed->"请允许 ClipNear 显示悬浮窗，返回后将自动尝试连接。"
+            !online->"请确认电脑端已运行，两端连接同一局域网。换网后会自动查找已配对的电脑。"
             else->"复制一行文字，在电脑输入框按下快捷键。配对电脑可请求读取，请只连接自己的电脑。"
         }
         // Discovery can update the saved IP while the address field is hidden.
         if (paired && !enabled && address.visibility==View.GONE) address.setText(prefs.getString("ip",""))
         address.visibility=if(enabled) View.GONE else View.VISIBLE
+        retry.visibility=if(enabled && allowed && !online) View.VISIBLE else View.GONE
         permission.visibility=if(allowed) View.GONE else View.VISIBLE
         forget.visibility=if(paired) View.VISIBLE else View.GONE
         primary.text=when { busy->"请在两端核对配对码"; !paired->"发起配对"; enabled->"暂停远程粘贴"; else->"启用远程粘贴" }

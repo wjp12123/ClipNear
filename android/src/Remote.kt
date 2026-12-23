@@ -22,10 +22,14 @@ class Remote : Service() {
     companion object {
         const val STATE = "app.clipnear.STATE"
         private const val CHANNEL = "link"
+        const val CONNECTED = "电脑已连接"
+        private const val RETRY = "app.clipnear.RETRY"
         private const val STOP = "app.clipnear.STOP"
         @Volatile var status = "未运行"
-        fun start(ctx: Context) {
-            try { ctx.startForegroundService(Intent(ctx,Remote::class.java)) }
+        fun start(ctx: Context, retry: Boolean = false) {
+            val intent=Intent(ctx,Remote::class.java)
+            if (retry) intent.action=RETRY
+            try { ctx.startForegroundService(intent) }
             catch (_: RuntimeException) { status = "系统拒绝启动，请打开应用重试" }
         }
     }
@@ -38,16 +42,18 @@ class Remote : Service() {
     private var worker: Thread? = null
     private val callback = object : ConnectivityManager.NetworkCallback() {
         private var lastNetwork: Network? = null
-        private var addresses = emptyList<LinkAddress>()
+        private var addresses = emptySet<Pair<InetAddress,Int>>()
         override fun onAvailable(network: Network) {
             if (network != currentNet) reconnect()
+            else if (current == null) wake.release()
         }
         override fun onLost(network: Network) {
             if (network == currentNet) reconnect()
         }
         override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) {
             val ipv4 = properties.linkAddresses.filter { it.address is Inet4Address }
-            if (lastNetwork == network && addresses != ipv4) reconnect()
+                .map { it.address to it.prefixLength }.toSet()
+            if (lastNetwork == network && currentNet == network && addresses != ipv4) reconnect()
             else if (lastNetwork != network && current == null) wake.release()
             lastNetwork = network
             addresses = ipv4
@@ -102,6 +108,8 @@ class Remote : Service() {
         if (!enabled || !Settings.canDrawOverlays(this)) { stopSelf(); return START_NOT_STICKY }
         if (worker?.isAlive != true) {
             worker=Thread({ runLink() },"clipnear-link").apply { start() }
+        } else if (intent?.action==RETRY && lastReceived==0L) {
+            reconnect()
         } else checkConnection()
         return START_STICKY
     }
@@ -118,24 +126,25 @@ class Remote : Service() {
     private fun runLink() {
         val creds=try { credentials() } catch (_: Exception) { update("配对信息失效，请解除后重试"); return }
         val pin=creds.copyOfRange(0,32)
-        var delay=1
-        var failures=0
+        val retry=RetryPlan()
         while (live && enabled) {
-            wake.drainPermits()
+            if (wake.drainPermits()>0) retry.wake()
             val net=cm.activeNetwork
             val caps=net?.let { cm.getNetworkCapabilities(it) }
             if (net==null || caps==null || !(caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
                     caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))) {
-                update("等待 Wi-Fi")
-                delay=1
+                currentNet=null
+                update("等待 Wi-Fi 或有线网络")
+                retry.wake()
                 if (live) wake.tryAcquire(120,TimeUnit.SECONDS)
                 continue
             }
+            if (currentNet!=net) retry.wake()
             currentNet=net
             val saved=prefs.getString("ip","")!!
             val hosts=linkedSetOf<String>()
             // Try newly discovered addresses first after a failed direct connection.
-            if (failures>0 && failures%3==1) {
+            if (retry.discover) {
                 try {
                     val broadcast=cm.getLinkProperties(net)?.interfaceName?.let { NetworkInterface.getByName(it) }
                         ?.interfaceAddresses?.firstNotNullOfOrNull { it.broadcast } ?: InetAddress.getByName("255.255.255.255")
@@ -160,9 +169,8 @@ class Remote : Service() {
                         if (ip!=saved && live && enabled) prefs.edit().putString("ip",ip).apply()
                         socket.soTimeout=75000
                         lastReceived=SystemClock.elapsedRealtime()
-                        delay=1
-                        failures=0
-                        update("电脑已连接")
+                        retry.connected()
+                        update(CONNECTED)
                         while (live && enabled) {
                             val command=input.read()
                             lastReceived=SystemClock.elapsedRealtime()
@@ -180,14 +188,14 @@ class Remote : Service() {
                         }
                     }
                 } catch (_: Exception) {
-                    update("等待电脑连接")
+                    if (established) update("连接中断，正在重连")
                 } finally { lastReceived=0L; current=null }
                 if (established || wake.availablePermits()>0) break
             }
-            failures++
             if (live && enabled) {
-                if (wake.tryAcquire(delay.toLong(), TimeUnit.SECONDS)) delay=1
-                else delay=(delay*2).coerceAtMost(30)
+                val delay=retry.failed()
+                update("等待电脑连接，自动重试间隔 ${delay} 秒")
+                if (wake.tryAcquire(delay, TimeUnit.SECONDS)) retry.wake()
             }
         }
         creds.fill(0)

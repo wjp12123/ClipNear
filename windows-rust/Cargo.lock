@@ -155,7 +155,7 @@ dependencies = [
 
 [[package]]
 name = "clipnear-rust"
-version = "0.1.3"
+version = "0.1.4-rc1"
 dependencies = [
  "p12-keystore",
  "rustls",

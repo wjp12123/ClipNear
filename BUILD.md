@@ -1,8 +1,8 @@
 # 构建说明
 
-新版 Windows x64 客户端见 [Rust 构建与对照测试](windows-rust/README.md)。以下脚本构建安卓 v0.1.2 及 C# 回退版 ClipNear-CSharp.exe。
+新版 Windows x64 客户端见 [Rust 构建与对照测试](windows-rust/README.md)。以下脚本构建安卓 v0.1.4-rc1 及 C# 回退版 ClipNear-CSharp.exe。
 
-## 安卓与 C# v0.1.2
+## 安卓与 C# 回退版
 
 本版在 Windows 上直接调用工具链，无需 Gradle、Node 或联网拉取应用依赖。源码位于 `android` 和 `windows`。Windows 0.1.2 和协议测试指定 x86 目标以减少常驻内存，可在支持 32 位应用的 64 位 Windows 运行。
 
@@ -24,6 +24,13 @@ $local = Join-Path (Split-Path $PWD -Parent) 'ClipNear-local'
 ```
 
 可加 `-Target windows` 或 `-Target android` 单独构建。测试进程仅监听本机回环地址，不需要手机，也不会操作系统剪贴板。它模拟手机验证协议，不能替代安卓系统权限与真实输入框测试。
+
+安卓重试策略可在源码根目录单独执行 JVM 测试，不需要设备。使用已加入 PATH 的 Kotlin 编译器和 JDK。
+
+```powershell
+kotlinc android/src/RetryPlan.kt tests/RetryPlanTest.kt -include-runtime -d "$local/retry-test.jar"
+java -jar "$local/retry-test.jar"
+```
 
 首次构建 APK 会在指定的私有签名目录生成本地签名材料，口令由当前 Windows 用户的 DPAPI 保护。要覆盖升级须使用原签名，请妥善保管并排除在版本控制和发布包之外。本次构建的签名材料未收入交付包。在其他环境自行构建时，签名不同，可能要先卸载旧版并重新配对。
 
