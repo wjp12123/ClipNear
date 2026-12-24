@@ -54,6 +54,21 @@ fn main() -> io::Result<()> {
                         println!("ok")
                     }
                     "model" => println!("{}", link.view().model.as_deref() == Some("测试手机")),
+                    "health" => {
+                        let v = link.view();
+                        println!(
+                            "{}",
+                            if v.timed_out {
+                                "timeout"
+                            } else if v.checking {
+                                "checking"
+                            } else if v.online {
+                                "online"
+                            } else {
+                                "offline"
+                            }
+                        );
+                    }
                     "state" => {
                         let v = link.view();
                         println!(

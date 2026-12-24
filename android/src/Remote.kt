@@ -26,6 +26,8 @@ class Remote : Service() {
         private var phase=Phase.STOPPED
         val online get() = phase==Phase.ONLINE
         val invalid get() = phase==Phase.INVALID
+        val needsNetwork get() = phase==Phase.NETWORK
+        val retrying get() = phase==Phase.RETRYING
         var computer="Windows"
             private set
         private const val RETRY = "app.clipnear.RETRY"
@@ -99,6 +101,8 @@ class Remote : Service() {
     @Volatile private var live = true
     @Volatile private var current: Socket? = null
     @Volatile private var currentNet: Network? = null
+    private val power by lazy { getSystemService(PowerManager::class.java)!! }
+    @Volatile private var idleTimeout = idleLimit(0)
     @Volatile private var lastReceived = 0L
     private var worker: Thread? = null
     private val callback = object : ConnectivityManager.NetworkCallback() {
@@ -107,6 +111,9 @@ class Remote : Service() {
         override fun onAvailable(network: Network) {
             if (network != currentNet) reconnect()
             else if (current == null) wake.release()
+        }
+        override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+            if (currentNet==null && usable(caps)) wake.release()
         }
         override fun onLost(network: Network) {
             if (network == currentNet) reconnect()
@@ -133,7 +140,7 @@ class Remote : Service() {
     private fun checkConnection() {
         val last = lastReceived
         if (current == null) wake.release()
-        else if (last != 0L && SystemClock.elapsedRealtime() - last > 65000) reconnect()
+        else if (last != 0L && SystemClock.elapsedRealtime() - last > idleTimeout) reconnect()
     }
     private fun reconnect() {
         fetches.cancel()
@@ -145,7 +152,7 @@ class Remote : Service() {
         val open = PendingIntent.getActivity(this,0,Intent(this,Main::class.java),PendingIntent.FLAG_IMMUTABLE)
         val stop = PendingIntent.getService(this,1,Intent(this,Remote::class.java).setAction(STOP),PendingIntent.FLAG_IMMUTABLE)
         return Notification.Builder(this,CHANNEL).setSmallIcon(R.drawable.notice)
-            .setContentTitle("ClipNear  ·  " + text).setContentText("仅允许配对电脑按需读取单行文本")
+            .setContentTitle("ClipNear  ·  " + text).setContentText("双向按需取文 · 仅限配对设备")
             .setOngoing(true).setOnlyAlertOnce(true).setContentIntent(open)
             .addAction(Notification.Action.Builder(null as android.graphics.drawable.Icon?,"暂停",stop).build()).build()
     }
@@ -199,21 +206,23 @@ class Remote : Service() {
         super.onDestroy()
     }
 
+    private fun usable(caps:NetworkCapabilities) = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+
     private fun runLink() {
         val creds=try { credentials() } catch (_: Exception) { update("配对信息失效，请解除后重试",Phase.INVALID); return }
         val pin=creds.copyOfRange(0,32)
         val retry=RetryPlan()
-        var named=true
+        var mode=6
         while (live && enabled) {
             if (wake.drainPermits()>0) retry.wake()
             val net=cm.activeNetwork
             val caps=net?.let { cm.getNetworkCapabilities(it) }
-            if (net==null || caps==null || !(caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
-                    caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))) {
+            if (net==null || caps==null || !usable(caps)) {
                 currentNet=null
                 update("等待 Wi-Fi 或有线网络",Phase.NETWORK)
                 retry.wake()
-                if (live) wake.tryAcquire(120,TimeUnit.SECONDS)
+                if (live) wake.tryAcquire(15,TimeUnit.MINUTES)
                 continue
             }
             if (currentNet!=net) retry.wake()
@@ -229,6 +238,7 @@ class Remote : Service() {
                 } catch (_: Exception) {}
             }
             hosts.add(saved)
+            var issue="连接中断"
             for (ip in hosts) {
                 if (!live || !enabled || cm.activeNetwork!=net) break
                 var established=false
@@ -240,9 +250,10 @@ class Remote : Service() {
                         val input=socket.inputStream
                         val out=socket.outputStream
                         // Older desktops close unknown sessions. Retry their original handshake.
-                        val useName=named
-                        named=false
-                        out.write(if(useName) 5 else 2)
+                        val kind=mode
+                        val useName=kind>=5
+                        mode=if(kind==6) 5 else 2
+                        out.write(kind)
                         out.write(creds,32,32)
                         if(useName){
                             val model=deviceLabel(Build.MODEL,"Android").encodeToByteArray()
@@ -255,20 +266,26 @@ class Remote : Service() {
                             if(size !in 1..80) throw IOException()
                             val bytes=ByteArray(size)
                             DataInputStream(input).readFully(bytes)
-                            named=true
+                            mode=kind
                             deviceLabel(bytes.decodeToString(),"Windows")
                         }else "Windows"
                         established=true
                         if (ip!=saved && live && enabled) prefs.edit().putString("ip",ip).apply()
-                        socket.soTimeout=75000
+                        idleTimeout=idleLimit(0)
+                        socket.soTimeout=idleTimeout
                         lastReceived=SystemClock.elapsedRealtime()
                         retry.connected()
                         update("电脑已连接",Phase.ONLINE,pc)
                         while (live && enabled) {
                             val command=input.read()
+                            val response=if(command==0) heartbeat(kind,power.isInteractive) else 0
+                            if (idleTimeout!=idleLimit(response)) {
+                                idleTimeout=idleLimit(response)
+                                socket.soTimeout=idleTimeout
+                            }
                             lastReceived=SystemClock.elapsedRealtime()
                             when (command) {
-                                0 -> out.write(0)
+                                0 -> out.write(response)
                                 1 -> {
                                     val reply=readOnce { live && enabled && current?.isClosed==false }
                                     try {
@@ -280,8 +297,8 @@ class Remote : Service() {
                             }
                         }
                     }
-                } catch (_: Exception) {
-                    if (established) update("连接中断，正在重连")
+                } catch (e: Exception) {
+                    issue=linkIssue(e)
                 } finally {
                     lastReceived=0L
                     current=null
@@ -290,8 +307,8 @@ class Remote : Service() {
                 if (established || wake.availablePermits()>0) break
             }
             if (live && enabled) {
-                val delay=retry.failed()
-                update("等待电脑连接，自动重试间隔 ${delay} 秒")
+                val delay=retry.failed(!power.isInteractive)
+                update("$issue，${delay} 秒后重试")
                 if (wake.tryAcquire(delay, TimeUnit.SECONDS)) retry.wake()
             }
         }

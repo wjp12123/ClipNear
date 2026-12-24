@@ -62,7 +62,7 @@ class Main : Activity() {
     override fun onCreate(savedInstanceState:Bundle?) {
         super.onCreate(savedInstanceState)
         window.setFlags(WindowManager.LayoutParams.FLAG_SECURE,WindowManager.LayoutParams.FLAG_SECURE)
-        val scroll=ScrollView(this)
+        val scroll=ScrollView(this).apply { setBackgroundColor(Color.rgb(242,247,246)) }
         body=LinearLayout(this).apply {
             orientation=LinearLayout.VERTICAL; isFocusableInTouchMode=true
             setPadding(dp(22),dp(22),dp(22),dp(30))
@@ -78,11 +78,16 @@ class Main : Activity() {
         }
         body.place(label("ClipNear",29,ink,true))
         body.place(label("双向取文   ·   局域网   /   ${packageManager.getPackageInfo(packageName,0).versionName}",14,subtle),2)
-        val card=LinearLayout(this).apply {
+        fun section()=LinearLayout(this).apply {
             orientation=LinearLayout.VERTICAL; background=shape(Color.WHITE,21)
             setPadding(dp(19),dp(18),dp(19),dp(19))
         }
-        state=label("",14,green,true); card.place(state)
+        val card=section()
+        state=label("",14,green,true).apply {
+            setPadding(dp(12),dp(7),dp(12),dp(7))
+            accessibilityLiveRegion=View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        card.addView(state,LinearLayout.LayoutParams(-2,-2))
         heading=label("",22,ink,true); card.place(heading,10)
         note=label("",15,subtle); card.place(note,8)
         scan=button("扫码配对") { scanComputer() }
@@ -135,16 +140,18 @@ class Main : Activity() {
         }
         card.place(forget,10,48)
         body.place(card,22)
-        body.place(label("控制中心快捷取文",17,ink,true),23)
-        body.place(label("添加「取电脑文字」磁贴，解锁后点一下即可替换手机剪贴板。电脑原文保持不变。",14,subtle),6)
-        if(Build.VERSION.SDK_INT>=33) body.place(button("添加到控制中心") { addTile() },10,45)
-        body.place(label("隐私与授权",17,ink,true),18)
-        body.place(label("电脑取手机文字时会短暂显示悬浮窗。授权反向取文后，已配对手机可以请求电脑当前文字。仅配对自己的设备。",14,subtle),6)
-        body.place(label("重启后自动恢复",17,ink,true),18)
-        body.place(label("允许本应用后台自启动。重启并首次解锁后会尝试重连，暂停后不再自启。",14,subtle),6)
+        val guide=section()
+        guide.place(label("手机 → 电脑",17,ink,true))
+        guide.place(label("手机解锁后，在电脑按取文快捷键。默认 Ctrl + Alt + V，可在电脑面板修改。",14,subtle),6)
+        guide.place(label("电脑 → 手机",17,ink,true),16)
+        guide.place(label("在电脑允许手机取文后，点上方复制按钮或控制中心的「取电脑文字」。成功后只替换手机剪贴板。",14,subtle),6)
+        if(Build.VERSION.SDK_INT>=33) guide.place(button("添加到控制中心") { addTile() },12,48)
+        body.place(guide,16)
+        body.place(label("隐私与后台运行",17,ink,true),20)
+        body.place(label("仅配对自己的设备。读取手机文字时会短暂显示悬浮窗。允许后台自启动后，重启并首次解锁会尝试重连，暂停后不再自启。",14,subtle),6)
         body.place(button("打开应用设置") {
             startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,Uri.parse("package:$packageName")))
-        },12,46)
+        },12,48)
         if(Build.VERSION.SDK_INT>=33) registerReceiver(changes, IntentFilter(Remote.STATE), RECEIVER_NOT_EXPORTED)
         else @Suppress("DEPRECATION") registerReceiver(changes,IntentFilter(Remote.STATE))
         render()
@@ -184,13 +191,18 @@ class Main : Activity() {
         val allowed=Settings.canDrawOverlays(this)
         state.text="●  "+when { busy->"正在配对"; !paired->"尚未配对"; !enabled->"已暂停"; !allowed->"缺少悬浮窗权限"; else->Remote.status }
         val online=Remote.online
-        state.setTextColor(if(enabled && allowed && online) green else subtle)
+        val warning=paired && enabled && (!allowed || Remote.invalid || Remote.retrying || Remote.needsNetwork)
+        val connected=enabled && allowed && online
+        state.setTextColor(when { warning->Color.rgb(140,72,10); connected->green; else->subtle })
+        state.background=shape(when { warning->Color.rgb(255,241,221); connected->mint; else->Color.rgb(235,240,244) },15)
         heading.text=when {
             busy->"正在等待配对确认"
             !paired->"连接你的电脑"
             !enabled->"恢复远程粘贴"
             !allowed->"需要悬浮窗权限"
             Remote.invalid->"需要重新配对"
+            Remote.needsNetwork->"等待局域网"
+            Remote.retrying->"正在自动重连"
             online->Remote.computer
             else->"正在连接电脑"
         }
@@ -200,15 +212,16 @@ class Main : Activity() {
             Remote.invalid && enabled->"请先核实电脑和手机配对状态。若配对信息失效，请在两端解除后重新配对。"
             !enabled->"地址有变化时，可在这里更新电脑地址。"
             !allowed->"请允许 ClipNear 显示悬浮窗，返回后将自动尝试连接。"
-            !online->"请确认电脑端已运行，两端连接同一局域网。换网后会自动查找已配对的电脑。"
-            else->"手机 → 电脑    Ctrl + Alt + V\n电脑 → 手机    先在电脑点「允许手机取文」。取文成功会替换手机剪贴板。"
+            Remote.needsNetwork->"请连接电脑所在的 Wi-Fi 或有线网络。网络恢复后会自动重试。"
+            !online->"确认电脑已唤醒并运行 ClipNear，且两端在同一局域网。若电脑地址变更，手机会自动查找。"
+            else->"请先在电脑点「允许手机取文」。复制成功会替换手机剪贴板，电脑原文保持不变。"
         }
         // Discovery can update the saved IP while the address field is hidden.
         if (paired && !enabled && address.visibility==View.GONE) address.setText(prefs.getString("ip",""))
         scan.visibility=if(!paired && allowed && !busy) View.VISIBLE else View.GONE
         address.visibility=if(enabled || busy) View.GONE else View.VISIBLE
-        fetch.visibility=if(enabled && allowed && online) View.VISIBLE else View.GONE
-        retry.visibility=if(enabled && allowed && !online && !Remote.invalid) View.VISIBLE else View.GONE
+        fetch.visibility=if(connected) View.VISIBLE else View.GONE
+        retry.visibility=if(enabled && allowed && !online && !Remote.invalid && !Remote.needsNetwork) View.VISIBLE else View.GONE
         permission.visibility=if(allowed) View.GONE else View.VISIBLE
         forget.visibility=if(paired) View.VISIBLE else View.GONE
         primary.text=when { busy && confirm==null->"取消连接"; busy->"正在确认配对"; !paired->"使用地址配对"; enabled->"暂停远程粘贴"; else->"启用远程粘贴" }

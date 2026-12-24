@@ -1,6 +1,6 @@
 # 构建说明
 
-新版 Windows x64 客户端见 [Rust 构建与对照测试](windows-rust/README.md)。以下脚本构建安卓 v0.2.0-rc2 及 C# 回退版 ClipNear-CSharp.exe。
+新版 Windows x64 客户端见 [Rust 构建与对照测试](windows-rust/README.md)。以下脚本构建安卓 v0.2.0-rc3 及 C# 回退版 ClipNear-CSharp.exe。
 
 ## 安卓与 C# 回退版
 
@@ -56,6 +56,10 @@ Windows 使用当前用户的 Run 启动项，命令为程序完整路径加 --t
 
 手机主动连接电脑，仅接受私有 IPv4 或链路本地地址。第一次在两端核对配对码后，手机固定电脑证书，后续通过 TLS 1.2 向电脑证明配对身份。手机使用 Android Keystore 保护配对材料，电脑使用当前用户 DPAPI，存放在 `%LOCALAPPDATA%\ClipNear`。不需要安装系统根证书。
 
-连接空闲时约每 30 秒一次心跳，不读取剪贴板。手机收到请求后才创建临时提示窗，获得焦点后读一次，立即放弃焦点。未连接时先尝试上次地址，失败后按需进行局域网发现。手机重试间隔从 1 秒逐次加倍，最高 30 秒。电脑端恢复或网络变化时通过原协议发送心跳，若 8 秒内未收到响应则释放失效连接。Android 17 上面向 API 37 构建时需要重新适配本地网络权限。本版目标 API 36。
+空闲心跳不读取剪贴板。RC3 会话类型 6 沿用类型 5 的设备名握手，心跳回复 0 时下次间隔 30 秒，回复 9 时为 60 秒。旧版电脑关闭未知会话后，手机依次尝试类型 5 和 2，仍检查配对证书。两种旧会话都只回复 0。已连接的 Rust 端等待响应的单次读取超时为 4 秒。安卓等待下条指令的超时分别为 45 秒和 75 秒。
+
+手机先尝试上次地址，失败后按需进行局域网发现。网络可用时退避从 1 秒开始，亮屏上限 30 秒，熄屏上限 120 秒。没有可用局域网时主要等待网络回调和唤醒，另每 15 分钟复查一次。
+
+Android 17 上面向 API 37 构建时需要重新适配本地网络权限。本版目标 API 36。
 
 设计依据包括 [Android 剪贴板接口](https://developer.android.com/reference/android/content/ClipboardManager)、[连接设备前台服务](https://developer.android.com/develop/background-work/services/fgs/service-types)、[Android 局域网访问规则](https://developer.android.com/privacy-and-security/local-network-permission) 和 [小米自启动说明](https://dev.mi.com/xiaomihyperos/documentation/detail?pId=1624)。参考了 [UniClipboard 的悬浮窗实现思路](https://github.com/UniClipboard/UniClipboard/blob/main/app/expo/modules/unic-engine/android/src/main/java/app/uniclipboard/engine/OverlayClipboardController.kt)，未引入其应用或后台同步引擎。

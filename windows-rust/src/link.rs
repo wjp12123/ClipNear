@@ -95,14 +95,14 @@ impl Peer {
             SetEvent(self.wake.as_raw_handle());
         }
     }
-    fn wait(&self, network: &OwnedHandle) -> io::Result<bool> {
+    fn wait(&self, network: &OwnedHandle, interval: u32) -> io::Result<bool> {
         let fd = self.socket.as_raw_socket() as usize;
         let events = [network.as_raw_handle(), self.wake.as_raw_handle()];
         unsafe {
             if WSAEventSelect(fd, events[0] as isize, (FD_READ | FD_CLOSE) as i32) != 0 {
                 return Err(error());
             }
-            let which = WaitForMultipleObjects(2, events.as_ptr(), 0, 30000);
+            let which = WaitForMultipleObjects(2, events.as_ptr(), 0, interval);
             if WSAEventSelect(fd, 0, 0) != 0 {
                 return Err(error());
             }
@@ -126,7 +126,9 @@ struct State {
     approval: Option<(String, mpsc::Sender<bool>)>,
     pairing: Option<TcpStream>,
     peer: Option<Arc<Peer>>,
-    pending: Option<Callback>,
+    pending: Option<(Instant, Callback)>,
+    checking: bool,
+    timed_out: bool,
 }
 impl State {
     fn cancel_pairing(&mut self) {
@@ -143,7 +145,9 @@ impl State {
             let _ = p.socket.shutdown(Shutdown::Both);
             p.signal();
         }
-        if let Some(done) = self.pending.take() {
+        self.checking = false;
+        self.timed_out = false;
+        if let Some((_, done)) = self.pending.take() {
             done(Err("连接已中断，请重试"))
         }
     }
@@ -155,6 +159,8 @@ impl State {
 }
 pub struct View {
     pub online: bool,
+    pub checking: bool,
+    pub timed_out: bool,
     pub paired: bool,
     pub waiting: bool,
     pub confirming: bool,
@@ -242,6 +248,8 @@ impl Link {
         let st = self.state.lock().unwrap();
         View {
             online: st.peer.is_some(),
+            checking: st.checking,
+            timed_out: st.timed_out,
             model: st.model.clone(),
             confirming: st.pairing.is_some(),
             paired: st.phone.is_some(),
@@ -328,11 +336,10 @@ impl Link {
         s.write_all(value.as_bytes())
     }
     pub fn probe(&self) {
-        let st = self.state.lock().unwrap();
-        if let Some(p) = &st.peer {
-            if st.pending.is_none() {
-                p.signal()
-            }
+        let mut st = self.state.lock().unwrap();
+        if st.pending.is_none() && st.peer.is_some() {
+            st.checking = true;
+            st.peer.as_ref().unwrap().signal();
         }
     }
     pub fn is_current(&self, peer: &Arc<Peer>) -> bool {
@@ -344,7 +351,7 @@ impl Link {
             return None;
         }
         let peer = st.peer.clone()?;
-        st.pending = Some(Box::new(done));
+        st.pending = Some((Instant::now(), Box::new(done)));
         peer.signal();
         Some(peer)
     }
@@ -383,10 +390,10 @@ impl Link {
             (self.changed)();
             return result;
         }
-        if !matches!(kind, 2 | 3 | 5) {
+        if !matches!(kind, 2 | 3 | 5 | 6) {
             return Err(error());
         }
-        let model = if kind == 5 {
+        let model = if kind >= 5 {
             let len = read::<1>(&mut s)?[0] as usize;
             if !(1..=80).contains(&len) {
                 return Err(error());
@@ -430,10 +437,16 @@ impl Link {
             st.peer = Some(peer.clone());
         }
         (self.changed)();
-        let result = self.session(&mut s, &peer, kind == 5);
+        let result = self.session(&mut s, &peer, kind);
         let mut st = self.state.lock().unwrap();
         if st.current(&peer) {
-            st.stop()
+            st.stop();
+            st.timed_out = result.as_ref().is_err_and(|e| {
+                matches!(
+                    e.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                )
+            });
         }
         drop(st);
         (self.changed)();
@@ -482,9 +495,9 @@ impl Link {
         drop(st);
         s.write_all(&[5])
     }
-    fn session(&self, s: &mut Tls, p: &Arc<Peer>, named: bool) -> io::Result<()> {
+    fn session(&self, s: &mut Tls, p: &Arc<Peer>, kind: u8) -> io::Result<()> {
         s.write_all(&[5])?;
-        if named {
+        if kind >= 5 {
             let name = std::env::var("COMPUTERNAME")
                 .ok()
                 .filter(|n| device_name(n))
@@ -493,29 +506,56 @@ impl Link {
             s.write_all(name.as_bytes())?;
         }
         let network = event()?;
+        let mut interval = 30_000;
+        s.sock.set_read_timeout(Some(Duration::from_secs(4)))?;
         loop {
-            let signalled = p.wait(&network)?;
+            let signalled = p.wait(&network, interval)?;
             let pull = {
-                let st = self.state.lock().unwrap();
+                let mut st = self.state.lock().unwrap();
                 if !st.current(p) {
                     return Err(error());
+                }
+                // A hotkey queued behind a slow heartbeat must not trigger a late read.
+                if signalled
+                    && st
+                        .pending
+                        .as_ref()
+                        .is_some_and(|(t, _)| t.elapsed() >= Duration::from_secs(3))
+                {
+                    let (_, done) = st.pending.take().unwrap();
+                    drop(st);
+                    done(Err("连接响应过慢，请重新按快捷键"));
+                    continue;
                 }
                 signalled && st.pending.is_some()
             };
             s.write_all(&[pull as u8])?;
             if !pull {
-                if read::<1>(s)? != [0] {
-                    return Err(error());
+                interval = match read::<1>(s)?[0] {
+                    0 => 30_000,
+                    9 if kind == 6 => 60_000,
+                    _ => return Err(error()),
+                };
+                let mut st = self.state.lock().unwrap();
+                if st.current(p) && st.checking {
+                    st.checking = false;
+                    drop(st);
+                    (self.changed)();
                 }
                 continue;
             }
+            interval = 30_000;
             let result = reply(s)?;
             let mut st = self.state.lock().unwrap();
             if !st.current(p) {
                 return Err(error());
             }
-            let done = st.pending.take().ok_or_else(error)?;
+            let (_, done) = st.pending.take().ok_or_else(error)?;
+            let notify = std::mem::take(&mut st.checking);
             drop(st);
+            if notify {
+                (self.changed)();
+            }
             done(result);
         }
     }

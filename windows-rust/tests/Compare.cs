@@ -129,15 +129,19 @@ class Compare {
         Check(Rejected(1,nonce),"second pair");
         Check(Rejected(2,nonce),"unknown device");
     }
-    static void NamedSession(){
-        using(var s=Open()){
+    static SslStream NamedConnect(byte kind){
+            var s=Open();
             var model=Encoding.UTF8.GetBytes("测试手机");
-            var msg=new byte[]{5}.Concat(token).Concat(new[]{(byte)model.Length}).Concat(model).ToArray();
+            var msg=new byte[]{kind}.Concat(token).Concat(new[]{(byte)model.Length}).Concat(model).ToArray();
             s.Write(msg,0,msg.Length);
             Check(s.ReadByte()==5,"named hello");
             var n=s.ReadByte();
             Check(n>0&&n<=80&&new BinaryReader(s).ReadBytes(n).Length==n,"computer label");
             Check(Ask("model")=="true","phone label");
+            return s;
+    }
+    static void NamedSession(){
+        using(var s=NamedConnect(5)){
             Pull(s);
         }
         WaitState("paired");
@@ -169,6 +173,47 @@ class Compare {
             return h;
         }
         throw new Exception("Missing test dialog");
+    }
+    [DllImport("user32.dll")] static extern bool RegisterHotKey(IntPtr h,int id,uint mods,uint key);
+    [DllImport("user32.dll")] static extern bool UnregisterHotKey(IntPtr h,int id);
+    [DllImport("user32.dll")] static extern IntPtr SendMessageW(IntPtr h,uint msg,IntPtr wp,IntPtr lp);
+    static void Hotkeys(string exe){
+        var h=Dialog();
+        var key=GetDlgItem(h,122);
+        var mods=GetDlgItem(h,121);
+        var path=Path.Combine(Path.GetTempPath(),"clipnear-lab-"+id,"hotkey.dat");
+        Check(RegisterHotKey(IntPtr.Zero,90,7,0x7a),"reserve test shortcut");
+        try{
+            SendMessageW(mods,0x14e,(IntPtr)3,IntPtr.Zero);
+            SendMessageW(key,0x14e,(IntPtr)46,IntPtr.Zero);
+            PostMessage(h,0x111,(IntPtr)123,IntPtr.Zero);
+            for(int i=0;i<100 && SendMessageW(key,0x147,IntPtr.Zero,IntPtr.Zero).ToInt32()!=43;i++)Thread.Sleep(10);
+            Check(SendMessageW(key,0x147,IntPtr.Zero,IntPtr.Zero).ToInt32()==43 && !File.Exists(path),"conflict rollback");
+            Check(!RegisterHotKey(IntPtr.Zero,91,3,0x77),"original shortcut remains bound");
+        } finally { UnregisterHotKey(IntPtr.Zero,90);UnregisterHotKey(IntPtr.Zero,91); }
+        SendMessageW(mods,0x14e,(IntPtr)3,IntPtr.Zero);
+        SendMessageW(key,0x14e,(IntPtr)46,IntPtr.Zero);
+        PostMessage(h,0x111,(IntPtr)123,IntPtr.Zero);
+        for(int i=0;i<100&&!File.Exists(path);i++)Thread.Sleep(10);
+        Start(exe);
+        h=Dialog();
+        Check(SendMessageW(GetDlgItem(h,122),0x147,IntPtr.Zero,IntPtr.Zero).ToInt32()==46,"saved selection");
+        PostMessage(h,0x111,(IntPtr)124,IntPtr.Zero);
+        for(int i=0;i<100&&SendMessageW(GetDlgItem(h,122),0x147,IntPtr.Zero,IntPtr.Zero).ToInt32()!=43;i++)Thread.Sleep(10);
+        Check(File.ReadAllBytes(path).SequenceEqual(new byte[]{3,0x77}),"restore lab default");
+        using(var locked=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read)){
+            key=GetDlgItem(h,122);
+            SendMessageW(GetDlgItem(h,121),0x14e,(IntPtr)3,IntPtr.Zero);
+            SendMessageW(key,0x14e,(IntPtr)46,IntPtr.Zero);
+            PostMessage(h,0x111,(IntPtr)123,IntPtr.Zero);
+            for(int i=0;i<100 && SendMessageW(key,0x147,IntPtr.Zero,IntPtr.Zero).ToInt32()!=43;i++)Thread.Sleep(10);
+            Check(SendMessageW(key,0x147,IntPtr.Zero,IntPtr.Zero).ToInt32()==43,"write failure rollback");
+            try{
+                Check(!RegisterHotKey(IntPtr.Zero,91,3,0x77),"old shortcut still registered");
+                Check(RegisterHotKey(IntPtr.Zero,90,7,0x7a),"new shortcut released");
+            }finally{UnregisterHotKey(IntPtr.Zero,90);UnregisterHotKey(IntPtr.Zero,91);}
+        }
+        Console.WriteLine("PASS hotkey conflict, rollback, restart, reset and write failure");
     }
     static void Resume(int reason){
         Check(PostMessage(Dialog(),0x218,(IntPtr)reason,IntPtr.Zero),"WM_POWERBROADCAST");
@@ -255,7 +300,18 @@ class Compare {
         WaitState("paired");
         using(var s=Connect()){
             Check(Ask("probe")=="ok"&&s.ReadByte()==0,"network probe");
-            WaitState("paired",11000);
+            WaitState("paired",6500);
+            Check(Ask("health")=="timeout","unresponsive peer cleared");
+        }
+        using(var s=Connect()){
+            Check(Ask("health")=="online","recovered after timeout");
+            PostMessage(Dialog(),0x111,(IntPtr)125,IntPtr.Zero);
+            Check(s.ReadByte()==0 && Ask("health")=="checking","manual probe without read");
+            Send("read");
+            Thread.Sleep(3250);
+            s.WriteByte(0);
+            Check(Receive()=="denied","expired pull discarded");
+            Pull(s);
         }
         using(var s=Connect()){Send("read");Check(s.ReadByte()==1,"pending");}
         Check(Receive()=="dropped","cancel request");
@@ -319,7 +375,7 @@ class Compare {
         Stop();
         var dir=Path.Combine(Path.GetTempPath(),"clipnear-lab-"+id);
         if(Directory.Exists(dir)){
-            foreach(var name in new[]{"pc.bin","phone.bin"})File.Delete(Path.Combine(dir,name));
+            foreach(var name in new[]{"pc.bin","phone.bin","hotkey.dat"})File.Delete(Path.Combine(dir,name));
             Directory.Delete(dir);
         }
         pin=null;token=null;
@@ -328,7 +384,7 @@ class Compare {
         id=Guid.NewGuid().ToString("N");
         try{
             bool reverse=args.Length>2;
-            Start(args[1]);CancelApprovedPair();
+            Start(args[1]);Hotkeys(args[1]);CancelApprovedPair();
             Start(args[0]);Pair();
             Discovery(args[1]);ReverseText();Protocol();Reconnect();
             Start(args[0]);using(var s=Connect())Pull(s);
@@ -342,13 +398,14 @@ class Compare {
             Start(args[1]);using(var s=Connect())Pull(s);
             Console.WriteLine("PASS Rust -> C# -> Rust");
             if(reverse){
-                Start(args[1]);using(var s=Connect()){
-                    s.ReadTimeout=35000;
-                    for(int i=1;i<=4;i++){
+                Start(args[1]);using(var s=NamedConnect(6)){
+                    s.ReadTimeout=66000;
+                    for(int i=1;i<=3;i++){
                         var watch=Stopwatch.StartNew();
                         Check(s.ReadByte()==0,"idle heartbeat");
-                        Check(watch.ElapsedMilliseconds>=29000,"early heartbeat "+watch.ElapsedMilliseconds+" ms");
-                        s.WriteByte(0);
+                        var expected=i==2?60000:30000;
+                        Check(Math.Abs(watch.ElapsedMilliseconds-expected)<4500,"heartbeat interval "+watch.ElapsedMilliseconds+" ms");
+                        s.WriteByte((byte)(i==1?9:0));
                         Sample("heartbeat "+i);
                     }
                     Pull(s);

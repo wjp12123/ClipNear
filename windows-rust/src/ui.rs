@@ -1,3 +1,5 @@
+#[path = "hotkey.rs"]
+mod hotkey;
 use crate::link::{self, Link};
 use std::{
     ffi::c_void,
@@ -14,7 +16,10 @@ use windows_sys::{
     core::w,
     Win32::{
         Foundation::*,
-        Graphics::Gdi::{FillRect, GetStockObject, InvalidateRect, BLACK_BRUSH, WHITE_BRUSH},
+        Graphics::Gdi::{
+            CreateFontIndirectW, DeleteObject, FillRect, GetObjectW, GetStockObject,
+            InvalidateRect, SetBkColor, SetTextColor, BLACK_BRUSH, LOGFONTW, WHITE_BRUSH,
+        },
         NetworkManagement::IpHelper::*,
         Networking::WinSock::AF_INET,
         System::{LibraryLoader::GetModuleHandleW, Registry::*},
@@ -29,7 +34,7 @@ const REPLY: u32 = WM_APP + 5;
 const RESTORE: u32 = WM_APP + 6;
 const TRAY_ACTION: u32 = WM_APP + 7;
 pub const OPEN: u32 = WM_APP + 8;
-pub const TITLE: *const u16 = w!("ClipNear  ·  Rust 0.2.0-rc2");
+pub const TITLE: *const u16 = w!("ClipNear  ·  Rust 0.2.0-rc3");
 static TASKBAR: OnceLock<u32> = OnceLock::new();
 const RUN: *const u16 = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 fn wide(s: &str) -> Vec<u16> {
@@ -175,8 +180,8 @@ fn focus() -> Option<(HWND, HWND)> {
             .then_some((target, g.hwndFocus))
     }
 }
-fn keys_up() -> bool {
-    [16, 17, 18, 91, 92, 86]
+fn keys_up(key: i32) -> bool {
+    [16, 17, 18, 91, 92, key]
         .into_iter()
         .all(|k| unsafe { GetAsyncKeyState(k) >= 0 })
 }
@@ -197,6 +202,7 @@ fn inputs(text: &str) -> Vec<INPUT> {
         .collect()
 }
 struct Target {
+    key: i32,
     peer: Arc<link::Peer>,
     windows: (HWND, HWND),
     when: Instant,
@@ -205,16 +211,16 @@ impl Target {
     fn waiting(&self) -> bool {
         self.when.elapsed() < Duration::from_millis(2200)
             && focus() == Some(self.windows)
-            && !keys_up()
+            && !keys_up(self.key)
     }
     fn send(&self, value: &str) -> bool {
-        if !link::valid(value) || focus() != Some(self.windows) || !keys_up() {
+        if !link::valid(value) || focus() != Some(self.windows) || !keys_up(self.key) {
             return false;
         }
         let events = inputs(value);
         let n = events.len() as u32;
         self.when.elapsed() <= Duration::from_secs(4)
-            && keys_up()
+            && keys_up(self.key)
             && focus() == Some(self.windows)
             && unsafe { SendInput(n, events.as_ptr(), size_of::<INPUT>() as i32) == n }
     }
@@ -240,6 +246,17 @@ fn notice(hwnd: HWND, message: &str) {
 unsafe extern "system" fn dialog(h: HWND, msg: u32, wp: usize, _lp: isize) -> isize {
     match msg {
         WM_INITDIALOG => 1,
+        WM_CTLCOLORDLG => GetStockObject(WHITE_BRUSH) as isize,
+        WM_CTLCOLORSTATIC => {
+            let color = match GetDlgCtrlID(_lp as HWND) {
+                110 | 113 | 118 | 126 => 0x005f6900,
+                111 => 0x00312a14,
+                _ => 0x00685847,
+            };
+            SetTextColor(wp as _, color);
+            SetBkColor(wp as _, 0xffffff);
+            GetStockObject(WHITE_BRUSH) as isize
+        }
         WM_DRAWITEM if wp == 117 && _lp != 0 => {
             paint_qr(&*(_lp as *const _));
             1
@@ -252,7 +269,7 @@ unsafe extern "system" fn dialog(h: HWND, msg: u32, wp: usize, _lp: isize) -> is
             PostMessageW(h, RESTORE, 0, 0);
             1
         }
-        WM_COMMAND => {
+        WM_COMMAND if wp >> 16 == 0 => {
             PostMessageW(h, ACTION, wp & 0xffff, 0);
             1
         }
@@ -274,10 +291,83 @@ unsafe extern "system" fn network(
 ) {
     PostMessageW(h.cast_mut(), PROBE, 0, 0);
 }
+#[derive(Clone, Copy, PartialEq)]
+enum Status {
+    Waiting,
+    Checking,
+    Online,
+    Error,
+}
+impl Status {
+    fn text(self) -> &'static str {
+        match self {
+            Self::Waiting => "等待设备",
+            Self::Checking => "正在检测",
+            Self::Online => "已连接",
+            Self::Error => "需要检查",
+        }
+    }
+    unsafe fn icon(self) -> HICON {
+        // Distinct symbols keep the four states legible without relying on colour.
+        let mut pixels = [0u32; 32 * 32];
+        let mut mask = [0xffu8; 128];
+        for (i, pixel) in pixels.iter_mut().enumerate() {
+            let x = (i % 32) as i32 - 16;
+            let y = (i / 32) as i32 - 16;
+            let r = x * x + y * y;
+            if r > 225 {
+                continue;
+            }
+            let (rgb, mark) = match self {
+                Self::Waiting => (0x566879, x.abs() <= 8 && y.abs() <= 2),
+                Self::Checking => (0xbf6500, (32..=90).contains(&r) && !(x > 0 && y < 0)),
+                Self::Online => (
+                    0x007b68,
+                    (-9..=-3).contains(&x) && (y - x - 8).abs() <= 3
+                        || (-3..=9).contains(&x) && (y + x - 2).abs() <= 3,
+                ),
+                Self::Error => (
+                    0xc13239,
+                    x.abs() <= 2 && ((-9..=2).contains(&y) || (6..=9).contains(&y)),
+                ),
+            };
+            *pixel = if mark { 0xffffffff } else { 0xff000000 | rgb };
+            mask[i / 8] &= !(0x80 >> (i % 8));
+        }
+        CreateIcon(
+            null_mut(),
+            32,
+            32,
+            1,
+            32,
+            mask.as_ptr(),
+            pixels.as_ptr().cast(),
+        )
+    }
+}
+unsafe fn title_font(h: HWND) -> windows_sys::Win32::Graphics::Gdi::HFONT {
+    let mut lf = LOGFONTW::default();
+    let base = SendDlgItemMessageW(h, 110, WM_GETFONT, 0, 0);
+    GetObjectW(
+        base as _,
+        size_of::<LOGFONTW>() as i32,
+        (&mut lf as *mut LOGFONTW).cast(),
+    );
+    lf.lfHeight = lf.lfHeight * 13 / 10;
+    lf.lfWeight = 650;
+    let font = CreateFontIndirectW(&lf);
+    if !font.is_null() {
+        for id in [110, 111, 118] {
+            SendDlgItemMessageW(h, id, WM_SETFONT, font as usize, 1);
+        }
+    }
+    font
+}
 struct Panel {
     h: HWND,
     link: Arc<Link>,
-    ico: HICON,
+    icons: [HICON; 4],
+    hotkey: hotkey::Hotkey,
 }
 impl Panel {
     fn refresh(&self, add: bool) -> bool {
@@ -285,15 +375,32 @@ impl Panel {
         let mut data = icon(self.h);
         data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         data.uCallbackMessage = TRAY;
-        data.hIcon = self.ico;
-        fill(
-            &mut data.szTip,
-            if state.online {
-                "ClipNear Rust · 已连接"
-            } else {
-                "ClipNear Rust · 等待连接"
-            },
-        );
+        let status = if self.hotkey.id == 0 || state.timed_out {
+            Status::Error
+        } else if state.checking {
+            Status::Checking
+        } else if state.online {
+            Status::Online
+        } else {
+            Status::Waiting
+        };
+        let info = if self.hotkey.id == 0 {
+            "快捷键不可用".into()
+        } else if state.timed_out {
+            "手机响应超时".into()
+        } else if let Some(name) = state.model.as_deref() {
+            format!("{} · {name}", status.text())
+        } else if state.online {
+            status.text().into()
+        } else if state.waiting {
+            "正在配对".into()
+        } else if state.paired {
+            "等待手机重连".into()
+        } else {
+            "尚未配对".into()
+        };
+        data.hIcon = self.icons[status as usize];
+        fill(&mut data.szTip, &format!("ClipNear · {info}"));
         let ok = unsafe { Shell_NotifyIconW(if add { NIM_ADD } else { NIM_MODIFY }, &data) != 0 };
         if unsafe { IsWindowVisible(self.h) } == 0 {
             return ok;
@@ -364,16 +471,36 @@ impl Panel {
             )
         } else if state.online {
             (
-                model.as_str(),
-                "在已解锁的手机上复制单行文字，然后在电脑输入框按下并松开快捷键。",
-                "Ctrl   +   Alt   +   V".into(),
+                if state.checking {
+                    "正在验证连接"
+                } else {
+                    model.as_str()
+                },
+                if state.checking {
+                    "正在等待手机回应。检测不会读取剪贴板。"
+                } else {
+                    "手机解锁后复制一行文字，选中电脑输入框，按下并松开下方快捷键。"
+                },
+                if self.hotkey.id == 0 {
+                    "请在下方重新设置快捷键".into()
+                } else {
+                    self.hotkey.label()
+                },
                 "收起到托盘",
                 "解除配对",
             )
         } else if state.paired {
             (
-                "等待手机自动重连",
-                "请确认两端在同一局域网。打开手机端，检查远程粘贴是否启用，或点「立即重试」。",
+                if state.timed_out {
+                    "手机响应超时"
+                } else {
+                    "等待手机自动重连"
+                },
+                if state.timed_out {
+                    "已释放无响应连接。请检查手机网络与后台运行权限，解锁后可点「立即重试」。"
+                } else {
+                    "请确认两端在同一局域网。打开手机端，检查远程粘贴是否启用，或点「立即重试」。"
+                },
                 address,
                 "收起到托盘",
                 "解除配对",
@@ -404,6 +531,7 @@ impl Panel {
             )
         };
         for (id, text) in [
+            (126, info.as_str()),
             (118, side),
             (119, tip),
             (
@@ -493,14 +621,30 @@ pub fn run(
             return Err(io::Error::last_os_error());
         }
         let handle = h as usize;
-        let link = Link::start(dir, addr, port, move || {
+        let link = Link::start(dir.clone(), addr, port, move || {
             PostMessageW(handle as HWND, CHANGE, 0, 0);
         })?;
         let ico = LoadIconW(instance, 1usize as _);
-        let panel = Panel {
+        let font = title_font(h);
+        let icons = [
+            Status::Waiting,
+            Status::Checking,
+            Status::Online,
+            Status::Error,
+        ]
+        .map(|s| {
+            let icon = s.icon();
+            if icon.is_null() {
+                ico
+            } else {
+                icon
+            }
+        });
+        let mut panel = Panel {
             h,
             link: link.clone(),
-            ico,
+            icons,
+            hotkey: hotkey::Hotkey::new(h, &dir, addr.is_loopback()),
         };
         SendMessageW(h, WM_SETICON, ICON_SMALL as usize, ico as isize);
         TASKBAR.get_or_init(|| RegisterWindowMessageW(w!("TaskbarCreated")));
@@ -514,15 +658,13 @@ pub fn run(
         if !addr.is_loopback() {
             NotifyUnicastIpAddressChange(AF_INET, Some(network), h, false, &mut change);
         }
-        let hotkey = RegisterHotKey(
-            h,
-            1,
-            MOD_NOREPEAT | MOD_ALT | MOD_CONTROL,
-            if addr.is_loopback() { 0x87 } else { 0x56 },
-        ) != 0;
-        if !hotkey {
-            SetDlgItemTextW(h, 116, w!("快捷键被占用，请释放后重启 ClipNear。"));
-            notice(h, "快捷键被占用，请释放后重启 ClipNear。");
+        if panel.hotkey.id == 0 {
+            let msg = format!(
+                "{} 被占用或不可用。请在面板更换组合或重新点「应用」。",
+                panel.hotkey.label()
+            );
+            SetDlgItemTextW(h, 116, wide(&msg).as_ptr());
+            notice(h, &msg);
         }
         if !tray || (!addr.is_loopback() && !link.view().paired) {
             panel.show()
@@ -531,6 +673,8 @@ pub fn run(
         let (tx, rx) = mpsc::channel();
         let mut target: Option<Target> = None;
         let mut pending_text = None;
+        let mut manual_check = false;
+        let mut diagnosis = false;
         let mut m = MSG::default();
         while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
             match m.message {
@@ -557,6 +701,21 @@ pub fn run(
                     panel.refresh(false);
                 }
                 CHANGE => {
+                    if manual_check {
+                        let status = link.view();
+                        if !status.checking {
+                            manual_check = false;
+                            let msg = if status.online {
+                                "手机响应正常。仅验证当前连接，未读取剪贴板。"
+                            } else {
+                                "连接已中断，请检查手机网络和后台运行权限。"
+                            };
+                            SetDlgItemTextW(h, 116, wide(msg).as_ptr());
+                        }
+                    } else if diagnosis {
+                        diagnosis = false;
+                        SetDlgItemTextW(h, 116, w!("仅在主动取文时读取。关闭窗口可收起到托盘。"));
+                    }
                     panel.refresh(false);
                 }
                 WM_TIMER if m.hwnd == h && m.wParam == 1 => {
@@ -567,6 +726,29 @@ pub fn run(
                 ACTION => {
                     let st = link.view();
                     match m.wParam {
+                        123 | 124 => {
+                            manual_check = false;
+                            diagnosis = false;
+                            let msg = panel.hotkey.apply(m.wParam == 124);
+                            SetDlgItemTextW(h, 116, wide(&msg).as_ptr());
+                        }
+                        125 => {
+                            diagnosis = true;
+                            let msg = if target.is_some() {
+                                "正在取文，请稍后再检测。"
+                            } else if st.online {
+                                manual_check = true;
+                                link.probe();
+                                "正在检查手机响应，检测期间不会读取剪贴板。"
+                            } else if !st.paired {
+                                "请先点击「开始配对」，并在两端核对配对码。"
+                            } else if addresses().is_empty() {
+                                "未找到局域网 IPv4 地址。请检查 Wi-Fi 或网线。"
+                            } else {
+                                "未收到手机连接。请检查同一局域网、手机后台权限和 TCP 43782 防火墙设置。"
+                            };
+                            SetDlgItemTextW(h, 116, wide(msg).as_ptr());
+                        }
                         120 if st.paired => {
                             if link.sharing() {
                                 link.set_sharing(false);
@@ -614,7 +796,12 @@ pub fn run(
                     }
                     panel.refresh(false);
                 }
-                WM_HOTKEY if m.wParam == 1 && hotkey && !addr.is_loopback() && target.is_none() => {
+                WM_HOTKEY
+                    if panel.hotkey.id != 0
+                        && m.wParam == panel.hotkey.id as usize
+                        && !addr.is_loopback()
+                        && target.is_none() =>
+                {
                     let Some(windows) = focus().filter(|(a, _)| *a != h) else {
                         notice(h, "请先选中其他应用的输入框");
                         continue;
@@ -626,6 +813,7 @@ pub fn run(
                         PostMessageW(handle as HWND, REPLY, 0, 0);
                     }) {
                         target = Some(Target {
+                            key: panel.hotkey.key(),
                             peer,
                             windows,
                             when,
@@ -683,11 +871,19 @@ pub fn run(
         if !change.is_null() {
             CancelMibChangeNotify2(change);
         }
-        if hotkey {
-            UnregisterHotKey(h, 1);
+        if panel.hotkey.id != 0 {
+            UnregisterHotKey(h, panel.hotkey.id);
         }
         Shell_NotifyIconW(NIM_DELETE, &icon(h));
         DestroyWindow(h);
+        for icon in icons {
+            if icon != ico {
+                DestroyIcon(icon);
+            }
+        }
+        if !font.is_null() {
+            DeleteObject(font);
+        }
         Ok(())
     }
 }
