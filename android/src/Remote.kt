@@ -38,7 +38,8 @@ class Remote : Service() {
             val now=SystemClock.elapsedRealtime()
             val uptime=if(online) (now-r.since)/1000 else 0
             val transfer=if(r.transfer==0L) "暂无" else "${r.direction} · ${(now-r.transfer)/1000} 秒前"
-            return "$status\nWindows ${version.ifEmpty { "未知" }}\n在线 ${uptime/60} 分 ${uptime%60} 秒 · 已重连 ${r.reconnects} 次\n最近传输  $transfer\n最近断线  ${r.lastIssue}\n\n仅统计本次服务运行，不保存文字。"
+            val link=r.currentNet?.label ?: if(r.usbDetected) "已检测到 USB 网卡" else "未检测到 USB 网卡"
+            return "$status\n$link\nWindows ${version.ifEmpty { "未知" }}\n在线 ${uptime/60} 分 ${uptime%60} 秒 · 已重连 ${r.reconnects} 次\n最近传输  $transfer\n最近断线  ${r.lastIssue}\n\n仅统计本次服务运行，不保存文字。"
         }
         private const val RETRY = "app.clipnear.RETRY"
         private const val STOP = "app.clipnear.STOP"
@@ -54,9 +55,10 @@ class Remote : Service() {
             service.fetchText()
         }
         @Volatile var status = "未运行"
-        fun start(ctx: Context, retry: Boolean = false) {
+        fun start(ctx: Context, retry: Boolean = false, usbAddress:String?=null) {
             val intent=Intent(ctx,Remote::class.java)
             if (retry) intent.action=RETRY
+            if(usbAddress!=null) intent.putExtra("usbAddress",usbAddress)
             try { ctx.startForegroundService(intent) }
             catch (_: RuntimeException) {
                 if (!online) {
@@ -92,7 +94,7 @@ class Remote : Service() {
         }
         handler.postDelayed(timeout,FetchSlot.TIMEOUT)
         fun allowed() = live && enabled && current===primary && !primary.isClosed &&
-            currentNet==net && cm.activeNetwork==net && unlocked() &&
+            currentNet==net && available(net) && unlocked() &&
             fetches.current(request,SystemClock.elapsedRealtime())
         Thread({
             val result=runCatching {
@@ -125,7 +127,11 @@ class Remote : Service() {
     private val cm by lazy { getSystemService(ConnectivityManager::class.java)!! }
     @Volatile private var live = true
     @Volatile private var current: Socket? = null
-    @Volatile private var currentNet: Network? = null
+    @Volatile private var currentNet: Route? = null
+    @Volatile private var usbDetected=false
+    private val usbRequest=java.util.concurrent.atomic.AtomicReference<String?>()
+    private var stopWatching:(()->Unit)?=null
+    private fun available(path:Route)=path.network==null || cm.activeNetwork==path.network
     private val power by lazy { getSystemService(PowerManager::class.java)!! }
     @Volatile private var idleTimeout = idleLimit(0)
     @Volatile private var lastReceived = 0L
@@ -134,19 +140,19 @@ class Remote : Service() {
         private var lastNetwork: Network? = null
         private var addresses = emptySet<Pair<InetAddress,Int>>()
         override fun onAvailable(network: Network) {
-            if (network != currentNet) reconnect()
+            if (currentNet?.network?.let { it!=network }==true) reconnect()
             else if (current == null) wake.release()
         }
         override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
             if (currentNet==null && usable(caps)) wake.release()
         }
         override fun onLost(network: Network) {
-            if (network == currentNet) reconnect()
+            if (network == currentNet?.network) reconnect()
         }
         override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) {
             val ipv4 = properties.linkAddresses.filter { it.address is Inet4Address }
                 .map { it.address to it.prefixLength }.toSet()
-            if (lastNetwork == network && currentNet == network && addresses != ipv4) reconnect()
+            if (lastNetwork == network && currentNet?.network == network && addresses != ipv4) reconnect()
             else if (lastNetwork != network && current == null) wake.release()
             lastNetwork = network
             addresses = ipv4
@@ -159,7 +165,11 @@ class Remote : Service() {
                 return
             }
             if (!live || !enabled) return
-            checkConnection()
+            if(intent.action==Intent.ACTION_POWER_DISCONNECTED && currentNet?.usb!=null) reconnect()
+            else checkConnection()
+            if(intent.action==Intent.ACTION_POWER_CONNECTED) {
+                Handler(mainLooper).postDelayed({ if(live && enabled && current==null) wake.release() },3000)
+            }
         }
     }
     private fun checkConnection(force:Boolean=false) {
@@ -238,9 +248,20 @@ class Remote : Service() {
         status = "准备连接"
         startForeground(1,notification(status),ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
         cm.registerDefaultNetworkCallback(callback)
+        if(Build.VERSION.SDK_INT>=36) stopWatching=runCatching {
+            watchTethers { names ->
+                if(live) {
+                    val link=currentNet?.usb
+                    if(link!=null && link.name !in names) reconnect()
+                    else if(current==null) wake.release()
+                }
+            }
+        }.getOrNull()
         val filter = IntentFilter(Intent.ACTION_SCREEN_ON).apply {
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_USER_PRESENT)
+            addAction(Intent.ACTION_POWER_CONNECTED)
+            addAction(Intent.ACTION_POWER_DISCONNECTED)
         }
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(screen,filter,RECEIVER_NOT_EXPORTED)
         else @Suppress("DEPRECATION") registerReceiver(screen,filter)
@@ -248,6 +269,7 @@ class Remote : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int,startId: Int): Int {
         if (intent?.action == STOP) prefs.edit().putBoolean("enabled",false).apply()
         if (!enabled || !Settings.canDrawOverlays(this)) { stopSelf(); return START_NOT_STICKY }
+        if(lastReceived==0L) intent?.getStringExtra("usbAddress")?.takeIf(::privateIp)?.let { usbRequest.set(it) }
         if (worker?.isAlive != true) {
             worker=Thread({ runLink() },"clipnear-link").apply { start() }
         } else if (intent?.action==RETRY && lastReceived==0L) {
@@ -261,6 +283,7 @@ class Remote : Service() {
         active=null
         live=false
         unregisterReceiver(screen)
+        stopWatching?.invoke()
         cm.unregisterNetworkCallback(callback)
         reconnect()
         phase=Phase.STOPPED
@@ -278,44 +301,64 @@ class Remote : Service() {
         val pin=creds.copyOfRange(0,32)
         val retry=RetryPlan()
         val sessions=SessionPlan()
-        var hostsToRetry:String?=null
+        var next:Pair<Route,String>?=null
+        var previousUsb:UsbLink?=null
         while (live && enabled) {
-            if (wake.drainPermits()>0) retry.wake()
-            val net=cm.activeNetwork
-            val caps=net?.let { cm.getNetworkCapabilities(it) }
-            if (net==null || caps==null || !usable(caps)) {
+            val woke=wake.drainPermits()>0
+            if (woke) retry.wake()
+            val usb=usbLink()
+            val network=cm.activeNetwork?.takeIf { cm.getNetworkCapabilities(it)?.let(::usable)==true }
+            val manual=usbRequest.getAndSet(null)
+            val hosts=linkedSetOf<Pair<Route,String>>()
+            next?.takeIf { (path,_) -> (path.usb==null || path.usb==usb) && available(path) }?.let { hosts.add(it) }
+            next=null
+            if(manual!=null) {
+                // One explicit attempt if the OS hides the downstream interface.
+                hosts.add(Route(null,usb?.takeIf { it.accepts(manual) }) to manual)
+            } else if(hosts.isEmpty()) {
+                if (usb!=null) {
+                    val path=Route(null,usb)
+                    val saved=prefs.getString(path.key,null)?.takeIf(usb::accepts)
+                    if(usb!=previousUsb || retry.discover || woke) {
+                        try {
+                            findComputer(path,InetAddress.getByName(usb.broadcast)).forEach { hosts.add(path to it) }
+                        } catch (_:Exception) {}
+                    }
+                    if(saved!=null) hosts.add(path to saved)
+                }
+                if(network!=null) {
+                    val path=Route(network)
+                    if(retry.discover && hosts.isEmpty()) {
+                        try {
+                            val broadcast=cm.getLinkProperties(network)?.interfaceName?.let { NetworkInterface.getByName(it) }
+                                ?.interfaceAddresses?.firstNotNullOfOrNull { it.broadcast } ?: InetAddress.getByName("255.255.255.255")
+                            findComputer(path,broadcast).forEach { hosts.add(path to it) }
+                        } catch (_:Exception) {}
+                    }
+                    prefs.getString(path.key,null)?.let { hosts.add(path to it) }
+                }
+            }
+            previousUsb=usb
+            usbDetected=usb!=null
+            if(hosts.isEmpty() && network==null && usb==null) {
                 currentNet=null
-                update("等待 Wi-Fi 或有线网络",Phase.NETWORK)
+                update("等待 USB 共享或局域网",Phase.NETWORK)
                 retry.wake()
-                if (live) wake.tryAcquire(15,TimeUnit.MINUTES)
+                if(live) wake.tryAcquire(15,TimeUnit.MINUTES)
                 continue
             }
-            if (currentNet!=net) retry.wake()
-            currentNet=net
-            val saved=prefs.getString("ip","")!!
-            val hosts=linkedSetOf<String>()
-            // Try newly discovered addresses first after a failed direct connection.
-            val next=hostsToRetry
-            hostsToRetry=null
-            if(next!=null) hosts.add(next)
-            else if (retry.discover) {
-                try {
-                    val broadcast=cm.getLinkProperties(net)?.interfaceName?.let { NetworkInterface.getByName(it) }
-                        ?.interfaceAddresses?.firstNotNullOfOrNull { it.broadcast } ?: InetAddress.getByName("255.255.255.255")
-                    hosts.addAll(findComputer(net,broadcast))
-                } catch (_: Exception) {}
-            }
-            hosts.add(saved)
             var negotiate=false
-            var issue="连接中断"
-            for (ip in hosts) {
-                if (!live || !enabled || cm.activeNetwork!=net) break
+            var issue=if(usb!=null) "USB 未发现电脑" else "连接中断"
+            for ((net,ip) in hosts) {
+                if (!live || !enabled || usbRequest.get()!=null) break
+                if(!available(net)) continue
+                currentNet=net
                 var established=false
                 var awaitingHello=false
                 try {
                     connect(ip,pin,net) {
                         current=it
-                        if (!live || !enabled || cm.activeNetwork!=net) throw IOException()
+                        if (!live || !enabled || !available(net) || usbRequest.get()!=null) throw IOException()
                     }.use { socket ->
                         val input=socket.inputStream
                         val out=socket.outputStream
@@ -354,12 +397,12 @@ class Remote : Service() {
                         var grant=if(kind==7) input.read().also { if(it !in 10..12) throw IOException() } else 0
                         sessions.connected()
                         established=true
-                        if (ip!=saved && live && enabled) prefs.edit().putString("ip",ip).apply()
+                        if (live && enabled && prefs.getString(net.key,null)!=ip) prefs.edit().putString(net.key,ip).apply()
                         idleTimeout=idleLimit(0)
                         socket.soTimeout=idleTimeout
                         lastReceived=SystemClock.elapsedRealtime()
                         retry.connected()
-                        update("电脑已连接",Phase.ONLINE,pc,pcVersion,grant)
+                        update("已连接 · ${net.label}",Phase.ONLINE,pc,pcVersion,grant)
                         while (live && enabled) {
                             val command=input.read()
                             if(command<0) throw EOFException()
@@ -376,7 +419,7 @@ class Remote : Service() {
                                     out.write(response)
                                     if(grant!=command) {
                                         grant=command
-                                        update("电脑已连接",Phase.ONLINE,pc,pcVersion,grant)
+                                        update("已连接 · ${net.label}",Phase.ONLINE,pc,pcVersion,grant)
                                     }
                                 }
                                 0 -> out.write(response)
@@ -394,20 +437,22 @@ class Remote : Service() {
                     }
                 } catch (e: Exception) {
                     if(awaitingHello && e is IOException && e !is java.io.InterruptedIOException &&
-                        wake.availablePermits()==0 && cm.activeNetwork==net && sessions.rejected()) {
+                        wake.availablePermits()==0 && available(net) && sessions.rejected()) {
                         // Retry compatibility handshakes only with this certificate-pinned peer.
-                        if(ip!=saved) hostsToRetry=ip
+                        next=net to ip
                         negotiate=true
                     }
                     issue=linkIssue(e)
                 } finally {
                     lastReceived=0L
                     current=null
+                    currentNet=null
                     fetches.cancel()
                 }
-                if (established || negotiate || wake.availablePermits()>0) break
+                if (established || negotiate || usbRequest.get()!=null) break
             }
             if (live && enabled) {
+                if(usbRequest.get()!=null) continue
                 if(negotiate) {
                     wake.tryAcquire(300,TimeUnit.MILLISECONDS)
                     continue

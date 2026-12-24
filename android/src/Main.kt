@@ -49,6 +49,7 @@ class Main : Activity() {
     private lateinit var address:EditText
     private lateinit var primary:Button
     private lateinit var retry:Button
+    private lateinit var usb:Button
     private lateinit var fetch:Button
     private lateinit var permission:Button
     private lateinit var forget:Button
@@ -110,6 +111,26 @@ class Main : Activity() {
             retry.postDelayed({ retry.isEnabled=true },2000)
         }
         card.place(retry,12,51)
+        usb=button("手动连接 USB 地址") {
+            val input=EditText(this).apply {
+                hint="电脑的 USB 网卡 IPv4 地址"
+                setSingleLine()
+                importantForAutofill=View.IMPORTANT_FOR_AUTOFILL_NO
+                setText(prefs.getString("usb_ip",""))
+            }
+            val dialog=AlertDialog.Builder(this).setTitle("USB 网络共享")
+                .setMessage("手机先开启 USB 网络共享，再输入电脑在该网卡上的地址。仍会验证原配对。")
+                .setView(input).setNegativeButton("取消",null).setPositiveButton("连接",null).show()
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val ip=input.text.toString().trim()
+                if(!privateIp(ip)) input.error="请输入局域网 IPv4 地址"
+                else {
+                    dialog.dismiss()
+                    if(enabled && !Remote.online) Remote.start(this,retry=true,usbAddress=ip)
+                }
+            }
+        }
+        card.place(usb,10,48)
         fetch=button("复制电脑文字到手机",true) { Remote.fetch(this) }
         card.place(fetch,12,51)
         primary=button("") {
@@ -267,19 +288,19 @@ class Main : Activity() {
             !enabled->"恢复远程粘贴"
             !allowed->"需要悬浮窗权限"
             Remote.invalid->"需要重新配对"
-            Remote.needsNetwork->"等待局域网"
+            Remote.needsNetwork->"等待网络共享或局域网"
             Remote.retrying->"正在自动重连"
             online->Remote.computer
             else->"正在连接电脑"
         }
         note.text=when {
             busy->"请保持电脑配对窗口打开。在两端确认相同的配对码。"
-            !paired->"两端连接同一局域网。在电脑点「开始配对」，扫码或手动输入电脑地址。"
+            !paired->"开启 USB 网络共享或连接同一局域网。在电脑点「开始配对」，扫码或输入电脑地址。"
             Remote.invalid && enabled->"请先核实电脑和手机配对状态。若配对信息失效，请在两端解除后重新配对。"
             !enabled->"地址有变化时，可在这里更新电脑地址。"
             !allowed->"请允许 ClipNear 显示悬浮窗，返回后将自动尝试连接。"
-            Remote.needsNetwork->"请连接电脑所在的 Wi-Fi 或有线网络。网络恢复后会自动重试。"
-            !online->"确认电脑已唤醒并运行 ClipNear，且两端在同一局域网。若电脑地址变更，手机会自动查找。"
+            Remote.needsNetwork->"可用数据线连接电脑并开启 USB 网络共享，或连接电脑所在的局域网。若未识别共享网卡，可手动输入电脑地址。"
+            !online->"确认电脑已运行 ClipNear。使用 USB 共享时若自动查找失败，可手动输入电脑的 USB 网卡地址。"
             Remote.permission==10->"电脑尚未授权。请在电脑选择「仅本次允许取文」或「始终允许此手机」。手机文字仍可粘贴到电脑。"
             else->permissionLabel(Remote.permission)+"。复制成功会替换手机剪贴板。"
         }
@@ -288,7 +309,8 @@ class Main : Activity() {
         scan.visibility=if(!paired && allowed && !busy) View.VISIBLE else View.GONE
         address.visibility=if(enabled || busy) View.GONE else View.VISIBLE
         fetch.visibility=if(connected && Remote.permission!=10) View.VISIBLE else View.GONE
-        retry.visibility=if(enabled && allowed && !online && !Remote.invalid && !Remote.needsNetwork) View.VISIBLE else View.GONE
+        retry.visibility=if(enabled && allowed && !online && !Remote.invalid) View.VISIBLE else View.GONE
+        usb.visibility=retry.visibility
         permission.visibility=if(allowed) View.GONE else View.VISIBLE
         forget.visibility=if(paired) View.VISIBLE else View.GONE
         primary.text=when { busy && confirm==null->"取消连接"; busy->"正在确认配对"; !paired->"使用地址配对"; enabled->"暂停远程粘贴"; else->"启用远程粘贴" }

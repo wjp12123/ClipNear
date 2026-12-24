@@ -18,7 +18,6 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 import javax.net.ssl.*
 
-const val PORT = 43782
 val Context.prefs get() = getSharedPreferences("pair", Context.MODE_PRIVATE)
 val Context.paired get() = prefs.contains("peer")
 val Context.enabled get() = paired && prefs.getBoolean("enabled", false)
@@ -62,14 +61,24 @@ private class Pin(private val expected: ByteArray?) : X509TrustManager {
     }
 }
 
-fun connect(address: String, pin: ByteArray?, net: Network?, onOpen: (Socket) -> Unit): SSLSocket {
+// A null network is used for USB only, or a user-selected pairing address.
+data class Route(val network:Network?,val usb:UsbLink?=null) {
+    val key get()=if(network==null) "usb_ip" else "ip"
+    val label get()=when { network!=null -> "局域网"; usb!=null -> "USB 网络共享"; else -> "手动地址" }
+}
+
+fun connect(address: String, pin: ByteArray?, net: Route?, onOpen: (Socket) -> Unit): SSLSocket {
     require(privateIp(address))
     val context = SSLContext.getInstance("TLS")
     context.init(null, arrayOf(Pin(pin)), null)
     val raw = Socket()
     try {
         onOpen(raw)
-        net?.bindSocket(raw)
+        net?.network?.bindSocket(raw)
+        net?.usb?.let {
+            require(it.accepts(address))
+            raw.bind(InetSocketAddress(it.ip,0))
+        }
         raw.tcpNoDelay = true
         raw.soTimeout = 6000
         raw.connect(InetSocketAddress(address, PORT), 3500)
@@ -85,10 +94,11 @@ fun connect(address: String, pin: ByteArray?, net: Network?, onOpen: (Socket) ->
 
 private fun Context.localLinks():List<Pair<String,Int>> {
     val cm=getSystemService(ConnectivityManager::class.java) ?: return emptyList()
-    val net=cm.activeNetwork ?: return emptyList()
-    return cm.getLinkProperties(net)?.linkAddresses.orEmpty().mapNotNull {
+    val usb=usbLink()
+    val lan=cm.activeNetwork?.let { cm.getLinkProperties(it) }?.linkAddresses.orEmpty().mapNotNull {
         if(it.address is Inet4Address) it.address.hostAddress?.let { ip -> ip to it.prefixLength } else null
     }
+    return if(usb==null) lan else listOf(usb.ip to usb.prefix)+lan
 }
 
 fun Context.pair(address:String, invite:Invite?, onOpen:(Socket)->Unit, approve:(String)->Boolean) {
@@ -115,16 +125,19 @@ fun Context.pair(address:String, invite:Invite?, onOpen:(Socket)->Unit, approve:
         token.fill(0)
         out.write(4)
         if (input.read() != 5) throw IOException()
-        check(prefs.edit().putString("peer",encrypted).putString("ip",tls.inetAddress.hostAddress)
-            .putBoolean("enabled", true).commit())
+        val host=tls.inetAddress.hostAddress ?: throw IOException()
+        val edit=prefs.edit().putString("peer",encrypted).putString("ip",host)
+        if(usbLink()?.accepts(host)==true) edit.putString("usb_ip",host)
+        check(edit.putBoolean("enabled", true).commit())
     }
 }
 
 // Only search after the last known address fails. Responses are untrusted until TLS pinning succeeds.
-fun findComputer(net: Network, broadcast: InetAddress): Set<String> {
+fun findComputer(net: Route, broadcast: InetAddress): Set<String> {
     val hosts = linkedSetOf<String>()
-    DatagramSocket().use { socket ->
-        net.bindSocket(socket)
+    val source=net.usb?.let { InetSocketAddress(it.ip,0) }
+    DatagramSocket(source ?: InetSocketAddress(0)).use { socket ->
+        net.network?.bindSocket(socket)
         socket.broadcast = true
         val data = "ClipNear/1?".toByteArray()
         socket.send(DatagramPacket(data, data.size, broadcast, PORT))
@@ -136,8 +149,9 @@ fun findComputer(net: Network, broadcast: InetAddress): Set<String> {
             val packet = DatagramPacket(ByteArray(32), 32)
             try { socket.receive(packet) } catch (_: SocketTimeoutException) { break }
             val ip = packet.address.hostAddress ?: continue
-            if (packet.port == PORT && privateIp(ip) && String(packet.data, 0, packet.length) == "ClipNear/1!")
-                hosts.add(ip)
+            val text=String(packet.data,0,packet.length)
+            if(net.usb?.acceptsReply(ip,packet.port,text) ?:
+                (packet.port==PORT && privateIp(ip) && text=="ClipNear/1!")) hosts.add(ip)
         }
     }
     return hosts

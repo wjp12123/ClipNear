@@ -32,6 +32,8 @@ kotlinc android/src/RetryPlan.kt tests/RetryPlanTest.kt -include-runtime -d "$lo
 java -jar "$local/retry-test.jar"
 kotlinc android/src/Invite.kt tests/InviteTest.kt -include-runtime -d "$local/invite-test.jar"
 java -jar "$local/invite-test.jar"
+kotlinc android/src/Invite.kt android/src/Usb.kt tests/UsbTest.kt -include-runtime -d "$local/usb-test.jar"
+java -jar "$local/usb-test.jar"
 kotlinc android/src/FetchSlot.kt tests/FetchSlotTest.kt -include-runtime -d "$local/fetch-test.jar"
 java -jar "$local/fetch-test.jar"
 kotlinc android/src/DesktopText.kt tests/DesktopTextTest.kt -include-runtime -d "$local/text-test.jar"
@@ -44,12 +46,19 @@ java -jar "$local/update-test.jar"
 
 Windows 使用当前用户的 Run 启动项，命令为程序完整路径加 --tray。菜单负责开关。直接运行 EXE 仍显示主界面。手动退出时不会自动重启进程。
 
+## USB 共享测试版
+
+0.3.0-test1 只需构建 Android，Windows 沿用 RC4 的发现和取文协议。已配对手机从 [NetworkInterface](https://developer.android.com/reference/java/net/NetworkInterface#getNetworkInterfaces()) 查找 rndis、usb 或 ncm 开头且后缀为数字或空的接口，使用该接口的局域网 IPv4 和前缀计算定向广播地址。只接收同子网、正确端口和协议的发现响应，后续仍需通过原配对证书校验。自动发现、主连接、亮屏检查与反向取文使用同一共享接口。手动输入只尝试指定的局域网地址，无法识别共享接口时交由系统选路，不会将移动网络当作广播目标。
+
+Android 16 及以上注册[共享接口变化回调](https://developer.android.com/reference/android/net/TetheringManager.TetheringEventCallback#onTetheredInterfacesChanged(java.util.Set))。旧系统或回调不可用时依靠插拔供电、网络变化、亮屏、返回前台和手动重试重新检查。保持健康的原连接，断开后优先尝试发现的 USB 地址，再回退当前可用的 Wi-Fi 或以太网。
+
 ## 实现索引
 
 | 文件 | 职责 |
 | --- | --- |
 | android/src/Main.kt | 授权、配对核对、暂停和解除 |
 | android/src/Wire.kt | TLS 客户端、证书固定、凭据保护与地址重新发现 |
+| android/src/Usb.kt、TetherEvents.kt | USB 共享网卡识别、子网校验和 Android 16 及以上共享状态通知 |
 | android/src/Remote.kt | 开机及更新恢复、设备连接服务、退避重连 |
 | android/src/ReadOnce.kt | 仅在有请求时临时获取焦点、读取与内容检查 |
 | windows/Link.cs | 一对一配对、TLS 服务、状态变化、心跳和远程读取 |
