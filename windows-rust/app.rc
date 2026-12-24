@@ -1,9 +1,9 @@
 #pragma code_page(65001)
 1 ICON "app.ico"
-101 DIALOGEX 0,0,388,260
+101 DIALOGEX 0,0,388,281
 STYLE 0x80C800C8
 EXSTYLE 0x00040000
-CAPTION "ClipNear  ·  Rust 0.2.0-rc3"
+CAPTION "ClipNear  ·  Rust 0.2.0-rc4"
 FONT 10,"Microsoft YaHei UI",400,0,134
 BEGIN
  LTEXT "ClipNear", 110, 16, 8, 140, 22
@@ -17,8 +17,9 @@ BEGIN
  PUSHBUTTON "", 115, 130, 148, 80, 24
  CONTROL "", -1, "STATIC", 0x50000011, 220, 44, 1, 128
  CONTROL "", 117, "STATIC", 0x4000000D, 230, 43, 148, 130
- CTEXT "", 118, 233, 58, 141, 30
- CTEXT "", 119, 233, 94, 141, 48
+ CTEXT "", 118, 233, 46, 141, 25
+ CTEXT "", 119, 233, 76, 141, 39
+ PUSHBUTTON "始终允许此手机", 127, 242, 120, 124, 23
  PUSHBUTTON "", 120, 242, 148, 124, 24
  CONTROL "", -1, "STATIC", 0x50000010, 16, 181, 356, 1
  LTEXT "取文快捷键", -1, 16, 197, 62, 16
@@ -26,7 +27,11 @@ BEGIN
  COMBOBOX 122, 191, 193, 48, 110, 0x50210003
  PUSHBUTTON "应用", 123, 246, 191, 52, 23
  PUSHBUTTON "恢复默认", 124, 304, 191, 68, 23
- LTEXT "仅在主动取文时读取。关闭窗口可收起到托盘。", 116, 16, 224, 356, 28
+ LTEXT "仅在主动取文时读取。关闭窗口可收起到托盘。", 116, 16, 219, 356, 27
+ PUSHBUTTON "本地诊断", 128, 16, 249, 87, 23
+ PUSHBUTTON "检查更新", 129, 110, 249, 87, 23
+ PUSHBUTTON "校验文件", 130, 204, 249, 87, 23
+ RTEXT "0.2.0-rc4", 131, 296, 254, 76, 18
 END
 1 VERSIONINFO
 FILEVERSION 0,2,0,0
@@ -37,8 +42,8 @@ BEGIN
  BEGIN
   BLOCK "080404B0"
   BEGIN
-   VALUE "FileDescription","ClipNear Rust 0.2.0-rc3"
-   VALUE "FileVersion","0.2.0-rc3"
+   VALUE "FileDescription","ClipNear Rust 0.2.0-rc4"
+   VALUE "FileVersion","0.2.0-rc4"
    VALUE "ProductName","ClipNear Rust"
   END
  END

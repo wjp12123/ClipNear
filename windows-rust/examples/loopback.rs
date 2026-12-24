@@ -95,8 +95,19 @@ fn main() -> io::Result<()> {
                         resume.take().unwrap().send(()).unwrap();
                         println!("ok");
                     }
-                    "allow" | "deny" => {
-                        link.set_sharing(input == "allow");
+                    "diag" => println!(
+                        "{}",
+                        if link.diagnostics().contains("Android 0.2.0")
+                            && link.diagnostics().contains("电脑 → 手机")
+                        {
+                            "yes"
+                        } else {
+                            "no"
+                        }
+                    ),
+                    "allow" | "deny" | "always" => {
+                        link.set_sharing(input != "deny", input == "always")
+                            .unwrap();
                         println!("ok")
                     }
                     "probe" => {

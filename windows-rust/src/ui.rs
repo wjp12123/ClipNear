@@ -1,5 +1,8 @@
 #[path = "hotkey.rs"]
 mod hotkey;
+#[path = "update.rs"]
+mod update;
+const UPDATED: u32 = WM_APP + 9;
 use crate::link::{self, Link};
 use std::{
     ffi::c_void,
@@ -34,7 +37,7 @@ const REPLY: u32 = WM_APP + 5;
 const RESTORE: u32 = WM_APP + 6;
 const TRAY_ACTION: u32 = WM_APP + 7;
 pub const OPEN: u32 = WM_APP + 8;
-pub const TITLE: *const u16 = w!("ClipNear  ·  Rust 0.2.0-rc3");
+pub const TITLE: *const u16 = w!("ClipNear  ·  Rust 0.2.0-rc4");
 static TASKBAR: OnceLock<u32> = OnceLock::new();
 const RUN: *const u16 = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 fn wide(s: &str) -> Vec<u16> {
@@ -429,12 +432,20 @@ impl Panel {
             ("等待手机确认", "请在手机上完成确认。\n取消后可以重新扫码。")
         } else if state.paired {
             (
-                if sharing {
-                    "手机取文已开启"
+                if state.persistent {
+                    "已长期授权"
+                } else if sharing {
+                    "已临时授权"
                 } else {
                     "手机取文已关闭"
                 },
-                "手机主动获取电脑文字时，\n会替换手机剪贴板。\n授权仅在本次运行有效。",
+                if state.persistent {
+                    "重启后仍允许这台手机取文。\n电脑锁屏时拒绝。"
+                } else if sharing {
+                    "退出电脑端后自动关闭。\n电脑锁屏时拒绝。"
+                } else {
+                    "允许手机按需取电脑文字。\n请选择授权期限。"
+                },
             )
         } else {
             (
@@ -452,6 +463,14 @@ impl Panel {
                     if has_qr { SW_HIDE } else { SW_SHOW },
                 );
             }
+            ShowWindow(
+                GetDlgItem(self.h, 127),
+                if state.paired && !sharing {
+                    SW_SHOW
+                } else {
+                    SW_HIDE
+                },
+            );
             ShowWindow(
                 GetDlgItem(self.h, 120),
                 if state.paired { SW_SHOW } else { SW_HIDE },
@@ -539,7 +558,7 @@ impl Panel {
                 if sharing {
                     "关闭授权"
                 } else {
-                    "允许手机取文"
+                    "仅本次允许取文"
                 },
             ),
             (111, title),
@@ -584,7 +603,11 @@ impl Panel {
                     menu,
                     if self.link.sharing() { MF_CHECKED } else { 0 },
                     4,
-                    w!("本次运行允许手机取电脑文字"),
+                    if self.link.sharing() {
+                        w!("关闭手机取文授权")
+                    } else {
+                        w!("仅本次允许手机取文")
+                    },
                 );
             }
             AppendMenuW(menu, 0, 3, w!("退出"));
@@ -615,6 +638,8 @@ pub fn run(
     ready: impl FnOnce(Arc<Link>),
 ) -> io::Result<()> {
     unsafe {
+        use windows_sys::Win32::UI::HiDpi::*;
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
         let instance = GetModuleHandleW(null());
         let h = CreateDialogParamW(instance, 101usize as _, null_mut(), Some(dialog), 0);
         if h.is_null() {
@@ -673,11 +698,34 @@ pub fn run(
         let (tx, rx) = mpsc::channel();
         let mut target: Option<Target> = None;
         let mut pending_text = None;
+        enum UpdateResult {
+            Check(Result<update::Release, &'static str>),
+            File(&'static str),
+        }
+        let (updates, results) = mpsc::channel();
+        let mut updating = false;
+        let mut digest: Option<String> = None;
         let mut manual_check = false;
         let mut diagnosis = false;
         let mut m = MSG::default();
         while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
             match m.message {
+                UPDATED => {
+                    if let Ok(result) = results.try_recv() {
+                        updating = false;
+                        SetDlgItemTextW(h, 129, w!("检查更新"));
+                        SetDlgItemTextW(h, 130, w!("校验文件"));
+                        match result {
+                            UpdateResult::Check(Ok(release)) => {
+                                digest = Some(release.digest.clone());
+                                update::show(h, &release);
+                            }
+                            UpdateResult::File(msg) | UpdateResult::Check(Err(msg)) => {
+                                MessageBoxW(h, wide(msg).as_ptr(), w!("ClipNear · 更新"), MB_OK);
+                            }
+                        }
+                    }
+                }
                 OPEN => panel.show(),
                 TRAY | TRAY_ACTION => match m.lParam as u32 {
                     WM_LBUTTONUP | WM_LBUTTONDBLCLK => panel.show(),
@@ -749,11 +797,70 @@ pub fn run(
                             };
                             SetDlgItemTextW(h, 116, wide(msg).as_ptr());
                         }
-                        120 if st.paired => {
-                            if link.sharing() {
-                                link.set_sharing(false);
-                            } else if MessageBoxW(h,w!("允许已配对手机在电脑解锁时请求当前剪贴板文字？可能包含密码等隐私内容。仅在本次运行有效，可随时从托盘关闭。"),w!("ClipNear · 允许手机取文"),MB_YESNO|MB_DEFBUTTON2|MB_ICONWARNING)==IDYES {
-                                link.set_sharing(true);
+                        129 | 130 if !updating && !addr.is_loopback() => {
+                            let tx = updates.clone();
+                            if m.wParam == 129 {
+                                digest = None;
+                                updating = true;
+                                SetDlgItemTextW(h, 129, w!("检查中…"));
+                                std::thread::spawn(move || {
+                                    let _ = tx.send(UpdateResult::Check(update::check()));
+                                    PostMessageW(handle as HWND, UPDATED, 0, 0);
+                                });
+                            } else if let Some(expected) = digest.clone() {
+                                if let Some(path) = update::choose(h) {
+                                    updating = true;
+                                    SetDlgItemTextW(h, 130, w!("校验中…"));
+                                    std::thread::spawn(move || {
+                                        let _ = tx.send(UpdateResult::File(update::verify(
+                                            path, expected,
+                                        )));
+                                        PostMessageW(handle as HWND, UPDATED, 0, 0);
+                                    });
+                                }
+                            } else {
+                                MessageBoxW(
+                                    h,
+                                    w!("请先检查更新，获取对应版本的校验值。"),
+                                    w!("ClipNear"),
+                                    MB_OK,
+                                );
+                            }
+                        }
+                        128 => {
+                            MessageBoxW(
+                                h,
+                                wide(&link.diagnostics()).as_ptr(),
+                                w!("ClipNear · 本地诊断"),
+                                MB_OK,
+                            );
+                        }
+                        120 | 127 if st.paired => {
+                            let allow = !link.sharing();
+                            let always = m.wParam == 127;
+                            if always && !allow {
+                                continue;
+                            }
+                            let prompt = if always {
+                                w!("始终允许这台配对手机在电脑解锁时取文？重启后仍有效，可能包含密码等隐私内容。可在面板随时关闭。")
+                            } else {
+                                w!("仅本次运行允许配对手机在电脑解锁时取文？可能包含密码等隐私内容。")
+                            };
+                            if (!allow
+                                || MessageBoxW(
+                                    h,
+                                    prompt,
+                                    w!("ClipNear · 允许手机取文"),
+                                    MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
+                                ) == IDYES)
+                                && link.set_sharing(allow, always).is_err()
+                            {
+                                MessageBoxW(
+                                    h,
+                                    w!("无法更改授权。请检查用户目录是否可写。原授权仍有效。"),
+                                    w!("ClipNear"),
+                                    MB_ICONERROR,
+                                );
                             }
                         }
                         2 => panel.hide(),
@@ -843,6 +950,8 @@ pub fn run(
                     if let Some(value) = pending_text.take() {
                         if !link.is_current(&t.peer) || !t.send(&value) {
                             notice(h, "已取消输入，请保持连接和输入焦点不变并松开快捷键");
+                        } else {
+                            link.pasted(&t.peer);
                         }
                         target = None;
                     }

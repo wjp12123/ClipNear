@@ -133,12 +133,58 @@ class Compare {
             var s=Open();
             var model=Encoding.UTF8.GetBytes("测试手机");
             var msg=new byte[]{kind}.Concat(token).Concat(new[]{(byte)model.Length}).Concat(model).ToArray();
+            if(kind==7) msg=msg.Concat(new byte[]{5}).Concat(Encoding.ASCII.GetBytes("0.2.0")).ToArray();
             s.Write(msg,0,msg.Length);
             Check(s.ReadByte()==5,"named hello");
             var n=s.ReadByte();
             Check(n>0&&n<=80&&new BinaryReader(s).ReadBytes(n).Length==n,"computer label");
             Check(Ask("model")=="true","phone label");
             return s;
+    }
+    static SslStream Modern(int expected){
+        var s=NamedConnect(7);
+        int n=s.ReadByte();
+        Check(n>0 && n<=32 && Encoding.ASCII.GetString(new BinaryReader(s).ReadBytes(n))=="0.2.0-rc4","desktop version");
+        Check(s.ReadByte()==expected,"initial grant");
+        return s;
+    }
+    static void ModernSession(string exe){
+        using(var s=Modern(10)){
+            using(var probe=Open()){
+                probe.Write(new byte[]{8}.Concat(token).ToArray(),0,33);
+                Check(probe.ReadByte()==5 && s.ReadByte()==10,"wake checks primary without reading");
+                s.WriteByte(9);
+            }
+            Check(Ask("allow")=="ok" && s.ReadByte()==11,"temporary status");s.WriteByte(0);
+            Pull(s);
+        }
+        Start(exe);
+        using(var s=Modern(10)){
+            Check(Ask("always")=="ok" && s.ReadByte()==12,"persist permission");s.WriteByte(0);
+        }
+        Start(exe);
+        using(var s=Modern(12)){
+            PhonePull(true);
+            Check(Ask("deny")=="ok" && s.ReadByte()==10,"revoke persistent");s.WriteByte(0);
+            PhonePull(false);
+            Check(Ask("diag")=="yes","version and last transfer");
+        }
+        Start(exe);
+        using(var s=Modern(10)){Check(Ask("always")=="ok" && s.ReadByte()==12,"regrant");s.WriteByte(0);}
+        var grantPath=Path.Combine(Path.GetTempPath(),"clipnear-lab-"+id,"allow.bin");
+        var previous=File.ReadAllBytes(grantPath);
+        Check(Ask("forget")=="ok","forget persistent");
+        Check(!File.Exists(Path.Combine(Path.GetTempPath(),"clipnear-lab-"+id,"allow.bin")),"cleared persisted permission");
+        Pair(true);
+        Stop();
+        File.WriteAllBytes(grantPath,previous);
+        Start(exe);
+        using(var s=Modern(10)){
+            PhonePull(false);
+            for(int i=0;i<1000;i++) Pull(s);
+        }
+        WaitState("paired");
+        Console.WriteLine("PASS wake probe, status, persistent grant, revocation, diagnostics and re-pair");
     }
     static void NamedSession(){
         using(var s=NamedConnect(5)){
@@ -336,7 +382,7 @@ class Compare {
         WaitState("paired");
         var times=new List<long>();
         Sample("before reconnects");
-        for(int i=0;i<20;i++){
+        for(int i=0;i<100;i++){
             var watch=Stopwatch.StartNew();
             using(var s=Connect()){
                 Check(Ask("probe")=="ok"&&s.ReadByte()==0,"reconnect probe");
@@ -347,7 +393,7 @@ class Compare {
             WaitState("paired");
         }
         times.Sort();
-        Console.WriteLine("20 reconnects through first pull: p50={0} p95={1} max={2} ms",times[9],times[18],times[19]);
+        Console.WriteLine("100 reconnects through first pull: p50={0} p95={1} max={2} ms",times[49],times[94],times[99]);
         Sample("after reconnects");
     }
     static void Benchmark(){
@@ -375,7 +421,7 @@ class Compare {
         Stop();
         var dir=Path.Combine(Path.GetTempPath(),"clipnear-lab-"+id);
         if(Directory.Exists(dir)){
-            foreach(var name in new[]{"pc.bin","phone.bin","hotkey.dat"})File.Delete(Path.Combine(dir,name));
+            foreach(var name in new[]{"pc.bin","phone.bin","hotkey.dat","allow.bin"})File.Delete(Path.Combine(dir,name));
             Directory.Delete(dir);
         }
         pin=null;token=null;
@@ -392,7 +438,7 @@ class Compare {
             Start(args[reverse?0:1]);Benchmark();
             Check(Ask("forget")=="ok"&&Rejected(2,token),"revoke");
             Cleanup();id=Guid.NewGuid().ToString("N");
-            Start(args[1]);Pair(true);NamedSession();
+            Start(args[1]);Pair(true);NamedSession();ModernSession(args[1]);
             Start(args[reverse?1:0]);Benchmark();
             if(reverse){Start(args[0]);using(var s=Connect())Pull(s);}
             Start(args[1]);using(var s=Connect())Pull(s);

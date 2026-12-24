@@ -17,13 +17,15 @@ class FetchTile : TileService() {
 
 fun Context.feedback(text:String) = Toast.makeText(this,text,Toast.LENGTH_SHORT).show()
 
-fun Context.copyDesktop(text:String) {
+fun Context.copyDesktop(text:String):Boolean {
     val clip=ClipData.newPlainText("ClipNear",text)
     clip.description.extras=PersistableBundle().apply { putBoolean("android.content.extra.IS_SENSITIVE",true) }
     try {
         getSystemService(ClipboardManager::class.java)!!.setPrimaryClip(clip)
         feedback("已复制电脑文字")
+        return true
     } catch (_: RuntimeException) {
         feedback("无法写入剪贴板，请在 ClipNear 内重试")
+        return false
     }
 }

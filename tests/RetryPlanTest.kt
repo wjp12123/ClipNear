@@ -1,6 +1,18 @@
 package app.clipnear
 
 fun main() {
+    val session=SessionPlan()
+    for (expected in listOf(7,7,6,5,2,2)) {
+        check(session.kind==expected)
+        check(session.rejected()==(expected!=2))
+    }
+    session.connected()
+    check(session.kind==7)
+    session.rejected()
+    check(session.kind==7)
+    check(shouldProbe(true,10000,false) && !shouldProbe(true,9999,false))
+    check(shouldProbe(true,0,true) && !shouldProbe(false,90000,true))
+    check((10..12).map(::permissionLabel).distinct().size==3)
     val plan=RetryPlan()
     plan.wake()
     check(!plan.discover)
@@ -18,12 +30,15 @@ fun main() {
     check(plan.failed()==1L)
     plan.connected()
     check((1..9).map { plan.failed(true) }==listOf(1L,2L,4L,8L,16L,32L,64L,120L,120L))
+    check(plan.failed(true)==120L && !plan.discover)
+    repeat(3){plan.failed(true)}
+    check(plan.discover)
     check(plan.failed(false)==30L)
     plan.wake()
     check(plan.discover && plan.failed()==2L)
-    for (kind in listOf(2,5,6)) {
+    for (kind in listOf(2,5,6,7)) {
         check(heartbeat(kind,true)==0)
-        check(heartbeat(kind,false)==if(kind==6) 9 else 0)
+        check(heartbeat(kind,false)==if(kind>=6) 9 else 0)
     }
     check(idleLimit(0)==45000 && idleLimit(9)==75000)
     check(linkIssue(java.net.SocketTimeoutException())=="电脑响应超时")

@@ -3,9 +3,11 @@ package app.clipnear
 // Owned by the link thread. A wake after a failure should not inherit a long backoff.
 class RetryPlan {
     private var failures=0
-    val discover get() = failures%3==1
+    private var asleep=false
+    val discover get() = if(asleep && failures>7) failures%6==1 else failures%3==1
 
     fun failed(screenOff:Boolean=false): Long {
+        asleep=screenOff
         val seconds=(1L shl failures.coerceAtMost(7)).coerceAtMost(if(screenOff) 120L else 30L)
         failures++
         return seconds
@@ -14,8 +16,29 @@ class RetryPlan {
     fun wake() { if (failures>0) failures=1 }
 }
 
-// Only a mode 6 peer understands the longer idle interval.
-fun heartbeat(kind:Int,interactive:Boolean) = if(kind==6 && !interactive) 9 else 0
+// Try the newest protocol twice before falling back on a pinned peer closing the handshake.
+// Never inherit a downgrade across established sessions.
+class SessionPlan {
+    private val modes=intArrayOf(7,7,6,5,2)
+    private var index=0
+    val kind get()=modes[index]
+    fun rejected():Boolean {
+        if(index==modes.lastIndex) return false
+        index++
+        return true
+    }
+    fun connected() { index=0 }
+}
+
+fun permissionLabel(code:Int) = when(code) {
+    10 -> "电脑尚未授权"
+    11 -> "电脑已临时授权"
+    12 -> "电脑已长期授权"
+    else -> "旧版电脑未报告授权状态"
+}
+fun shouldProbe(modern:Boolean,elapsed:Long,force:Boolean)=modern && (force || elapsed>=10000)
+
+fun heartbeat(kind:Int,interactive:Boolean) = if(kind>=6 && !interactive) 9 else 0
 fun idleLimit(response:Int) = if(response==9) 75000 else 45000
 
 fun linkIssue(error:Exception) = when(error) {

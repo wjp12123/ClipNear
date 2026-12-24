@@ -119,6 +119,12 @@ impl Peer {
 struct State {
     phone: Option<[u8; 32]>,
     share: bool,
+    persistent: bool,
+    version: Option<String>,
+    since: Option<Instant>,
+    reconnects: u32,
+    last_issue: Option<&'static str>,
+    last_transfer: Option<(Instant, &'static str)>,
     grant: u64,
     invite: Option<[u8; 16]>,
     model: Option<String>,
@@ -139,7 +145,18 @@ impl State {
             let _ = socket.shutdown(Shutdown::Both);
         }
     }
+    fn permission(&self) -> u8 {
+        if self.persistent {
+            12
+        } else if self.share {
+            11
+        } else {
+            10
+        }
+    }
     fn stop(&mut self) {
+        self.since = None;
+        self.version = None;
         self.model = None;
         if let Some(p) = self.peer.take() {
             let _ = p.socket.shutdown(Shutdown::Both);
@@ -159,6 +176,7 @@ impl State {
 }
 pub struct View {
     pub online: bool,
+    pub persistent: bool,
     pub checking: bool,
     pub timed_out: bool,
     pub paired: bool,
@@ -191,12 +209,19 @@ impl Link {
         } else {
             None
         };
+        // Bind permission to this pairing. A missing or unreadable grant defaults to off.
+        let persistent = phone.is_some_and(|id: [u8; 32]| {
+            load(&dir.join("allow.bin"))
+                .is_ok_and(|data| data.strip_prefix(b"ClipNear/allow/1/") == Some(&id[..]))
+        });
         let link = Arc::new(Self {
             dir,
             cert,
             config: Arc::new(config),
             state: Mutex::new(State {
                 phone,
+                share: persistent,
+                persistent,
                 ..Default::default()
             }),
             changed: Box::new(changed),
@@ -248,6 +273,7 @@ impl Link {
         let st = self.state.lock().unwrap();
         View {
             online: st.peer.is_some(),
+            persistent: st.persistent,
             checking: st.checking,
             timed_out: st.timed_out,
             model: st.model.clone(),
@@ -289,7 +315,12 @@ impl Link {
     }
     pub fn forget(&self) -> io::Result<()> {
         let mut st = self.state.lock().unwrap();
+        self.clear_permission()?;
         fs::remove_file(self.dir.join("phone.bin"))?;
+        st.persistent = false;
+        st.last_issue = None;
+        st.last_transfer = None;
+        st.reconnects = 0;
         st.phone = None;
         st.share = false;
         st.until = None;
@@ -301,10 +332,56 @@ impl Link {
     pub fn sharing(&self) -> bool {
         self.state.lock().unwrap().share
     }
-    pub fn set_sharing(&self, allow: bool) {
+    fn clear_permission(&self) -> io::Result<()> {
+        match fs::remove_file(self.dir.join("allow.bin")) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        }
+    }
+    pub fn set_sharing(&self, allow: bool, persistent: bool) -> io::Result<()> {
         let mut st = self.state.lock().unwrap();
-        st.share = allow && st.phone.is_some();
+        let id = st.phone.ok_or_else(error)?;
+        if allow && persistent {
+            save(
+                &self.dir.join("allow.bin"),
+                &[&b"ClipNear/allow/1/"[..], &id[..]].concat(),
+            )?;
+        } else {
+            self.clear_permission()?;
+        }
+        st.share = allow;
+        st.persistent = allow && persistent;
         st.grant = st.grant.wrapping_add(1);
+        if st.version.is_some() {
+            if let Some(peer) = st.peer.as_ref() {
+                peer.signal();
+            }
+        }
+        Ok(())
+    }
+    pub fn diagnostics(&self) -> String {
+        let st = self.state.lock().unwrap();
+        let duration = st
+            .since
+            .map(|t| {
+                format!(
+                    "在线 {} 分 {} 秒",
+                    t.elapsed().as_secs() / 60,
+                    t.elapsed().as_secs() % 60
+                )
+            })
+            .unwrap_or_else(|| "离线".into());
+        let transfer = st
+            .last_transfer
+            .map(|(t, way)| format!("{} · {} 秒前", way, t.elapsed().as_secs()))
+            .unwrap_or_else(|| "暂无".into());
+        format!("Windows {}  ·  Android {}\n{}  ·  已重连 {} 次\n最近传输  {}\n最近断线  {}\n\n仅统计本次运行，不保存文字。",env!("CARGO_PKG_VERSION"),st.version.as_deref().unwrap_or("未知"),duration,st.reconnects,transfer,st.last_issue.unwrap_or("暂无"))
+    }
+    pub fn pasted(&self, peer: &Arc<Peer>) {
+        let mut st = self.state.lock().unwrap();
+        if st.current(peer) {
+            st.last_transfer = Some((Instant::now(), "手机 → 电脑"));
+        }
     }
     fn send_desktop(&self, s: &mut Tls, peer: &Arc<Peer>, grant: u64) -> io::Result<()> {
         let started = Instant::now();
@@ -333,7 +410,12 @@ impl Link {
         }
         s.write_all(&[1])?;
         s.write_all(&(value.len() as u16).to_be_bytes())?;
-        s.write_all(value.as_bytes())
+        s.write_all(value.as_bytes())?;
+        let mut st = self.state.lock().unwrap();
+        if st.current(peer) {
+            st.last_transfer = Some((Instant::now(), "电脑 → 手机"));
+        }
+        Ok(())
     }
     pub fn probe(&self) {
         let mut st = self.state.lock().unwrap();
@@ -390,10 +472,10 @@ impl Link {
             (self.changed)();
             return result;
         }
-        if !matches!(kind, 2 | 3 | 5 | 6) {
+        if !matches!(kind, 2 | 3 | 5..=8) {
             return Err(error());
         }
-        let model = if kind >= 5 {
+        let model = if (5..=7).contains(&kind) {
             let len = read::<1>(&mut s)?[0] as usize;
             if !(1..=80).contains(&len) {
                 return Err(error());
@@ -408,6 +490,23 @@ impl Link {
         } else {
             None
         };
+        let version = if kind == 7 {
+            let n = read::<1>(&mut s)?[0] as usize;
+            if !(1..=32).contains(&n) {
+                return Err(error());
+            }
+            let mut bytes = vec![0; n];
+            s.read_exact(&mut bytes)?;
+            if !bytes
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+            {
+                return Err(error());
+            }
+            Some(String::from_utf8(bytes).map_err(|_| error())?)
+        } else {
+            None
+        };
         let digest = hash(&data[..])?;
         let peer = Arc::new(Peer {
             socket: s.sock.try_clone()?,
@@ -417,6 +516,20 @@ impl Link {
             let mut st = self.state.lock().unwrap();
             if !st.phone.is_some_and(|v| bool::from(v.ct_eq(&digest))) {
                 return Err(error());
+            }
+            if kind == 8 {
+                // A phone wake must get a response on the original connection.
+                let source = s.sock.peer_addr()?.ip();
+                let active = st
+                    .peer
+                    .as_ref()
+                    .filter(|p| {
+                        st.version.is_some() && p.socket.peer_addr().is_ok_and(|a| a.ip() == source)
+                    })
+                    .ok_or_else(error)?;
+                active.signal();
+                drop(st);
+                return s.write_all(&[5]);
             }
             if kind == 3 {
                 // A one-shot pull must never replace or cancel the primary session.
@@ -432,7 +545,15 @@ impl Link {
                     None => s.write_all(&[8]),
                 };
             }
+            if st.peer.is_some() {
+                st.last_issue = Some("旧连接被新连接替换");
+            }
+            if st.last_issue.is_some() {
+                st.reconnects += 1;
+            }
             st.stop();
+            st.version = version;
+            st.since = Some(Instant::now());
             st.model = model;
             st.peer = Some(peer.clone());
         }
@@ -446,6 +567,11 @@ impl Link {
                     e.kind(),
                     io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
                 )
+            });
+            st.last_issue = Some(if st.timed_out {
+                "手机响应超时"
+            } else {
+                "手机断开或网络中断"
             });
         }
         drop(st);
@@ -505,6 +631,13 @@ impl Link {
             s.write_all(&[name.len() as u8])?;
             s.write_all(name.as_bytes())?;
         }
+        if kind == 7 {
+            let version = env!("CARGO_PKG_VERSION").as_bytes();
+            s.write_all(&[version.len() as u8])?;
+            s.write_all(version)?;
+            let status = self.state.lock().unwrap().permission();
+            s.write_all(&[status])?;
+        }
         let network = event()?;
         let mut interval = 30_000;
         s.sock.set_read_timeout(Some(Duration::from_secs(4)))?;
@@ -529,11 +662,16 @@ impl Link {
                 }
                 signalled && st.pending.is_some()
             };
-            s.write_all(&[pull as u8])?;
+            let command = if kind == 7 && !pull {
+                self.state.lock().unwrap().permission()
+            } else {
+                pull as u8
+            };
+            s.write_all(&[command])?;
             if !pull {
                 interval = match read::<1>(s)?[0] {
                     0 => 30_000,
-                    9 if kind == 6 => 60_000,
+                    9 if kind >= 6 => 60_000,
                     _ => return Err(error()),
                 };
                 let mut st = self.state.lock().unwrap();

@@ -139,12 +139,21 @@ class Main : Activity() {
                 }.show()
         }
         card.place(forget,10,48)
-        body.place(card,22)
+        body.place(card,16)
+        val tools=LinearLayout(this).apply { orientation=LinearLayout.HORIZONTAL }
+        tools.addView(button("本地诊断") {
+            val local=packageManager.getPackageInfo(packageName,0).versionName
+            AlertDialog.Builder(this).setTitle("本地诊断").setMessage("Android $local\n"+Remote.diagnostics())
+                .setPositiveButton("关闭",null).show()
+        },LinearLayout.LayoutParams(0,dp(48),1f))
+        tools.addView(button("检查更新") { checkUpdates() },
+            LinearLayout.LayoutParams(0,dp(48),1f).apply { leftMargin=dp(10) })
+        body.place(tools,12)
         val guide=section()
         guide.place(label("手机 → 电脑",17,ink,true))
         guide.place(label("手机解锁后，在电脑按取文快捷键。默认 Ctrl + Alt + V，可在电脑面板修改。",14,subtle),6)
         guide.place(label("电脑 → 手机",17,ink,true),16)
-        guide.place(label("在电脑允许手机取文后，点上方复制按钮或控制中心的「取电脑文字」。成功后只替换手机剪贴板。",14,subtle),6)
+        guide.place(label("在电脑允许取文后，点上方复制按钮或控制中心的「取电脑文字」。仅对自己的设备开启长期授权。",14,subtle),6)
         if(Build.VERSION.SDK_INT>=33) guide.place(button("添加到控制中心") { addTile() },12,48)
         body.place(guide,16)
         body.place(label("隐私与后台运行",17,ink,true),20)
@@ -152,9 +161,66 @@ class Main : Activity() {
         body.place(button("打开应用设置") {
             startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,Uri.parse("package:$packageName")))
         },12,48)
+        body.place(button("校验安装包") { choosePackage() },10,48)
         if(Build.VERSION.SDK_INT>=33) registerReceiver(changes, IntentFilter(Remote.STATE), RECEIVER_NOT_EXPORTED)
         else @Suppress("DEPRECATION") registerReceiver(changes,IntentFilter(Remote.STATE))
         render()
+    }
+    private var checkingRelease=false
+    private var expectedDigest:String?=null
+    private fun checkUpdates() {
+        if(checkingRelease) return
+        checkingRelease=true
+        expectedDigest=null
+        feedback("正在检查更新")
+        Thread {
+            val result=runCatching { checkRelease() }
+            runOnUiThread {
+                checkingRelease=false
+                if(isFinishing || isDestroyed) return@runOnUiThread
+                val release=result.getOrNull()
+                if(release==null) {
+                    feedback(if(result.isSuccess) "尚未发布更新清单" else "无法检查更新，请检查网络或稍后再试")
+                    return@runOnUiThread
+                }
+                expectedDigest=release.digest
+                val newer=release.code>packageManager.getPackageInfo(packageName,0).longVersionCode
+                val dialog=AlertDialog.Builder(this)
+                    .setTitle(if(newer) "发现新版 ${release.version}" else "未发现更高版本")
+                    .setMessage("发布版本 ${release.version}\n${release.notes}\n\n下载后，可点「校验安装包」选择 APK 核对 SHA-256。")
+                    .setNegativeButton("关闭",null)
+                if(newer) dialog.setPositiveButton("打开下载链接") { _,_ ->
+                    val url=Uri.parse("https://github.com/wjp12123/ClipNear/raw/refs/heads/main/ClipNear.apk")
+                    try { startActivity(Intent(Intent.ACTION_VIEW,url)) }
+                    catch (_:ActivityNotFoundException) { feedback("未找到可用浏览器") }
+                }
+                dialog.show()
+            }
+        }.start()
+    }
+    @Suppress("DEPRECATION")
+    private fun choosePackage() {
+        if(expectedDigest==null) return feedback("请先检查更新，获取对应版本的校验值")
+        val picker=Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+            .setType("application/vnd.android.package-archive")
+        try { startActivityForResult(picker,4) }
+        catch (_:ActivityNotFoundException) { feedback("未找到文件选择器") }
+    }
+    private fun verifyDownload(uri:Uri) {
+        val digest=expectedDigest ?: return feedback("请重新检查更新后再校验")
+        if(uri.scheme!="content") return feedback("请从文件选择器选择下载的 APK")
+        Thread {
+            val result=runCatching {
+                contentResolver.openInputStream(uri)?.use { verifyPackage(it,digest) }
+            }.getOrNull()
+            runOnUiThread {
+                if(!isFinishing && !isDestroyed) feedback(when(result){
+                    true -> "SHA-256 与更新清单一致"
+                    false -> "校验不符，请勿安装此文件"
+                    else -> "无法读取所选文件"
+                })
+            }
+        }.start()
     }
     private fun addTile() {
         if(Build.VERSION.SDK_INT<33) return
@@ -214,13 +280,14 @@ class Main : Activity() {
             !allowed->"请允许 ClipNear 显示悬浮窗，返回后将自动尝试连接。"
             Remote.needsNetwork->"请连接电脑所在的 Wi-Fi 或有线网络。网络恢复后会自动重试。"
             !online->"确认电脑已唤醒并运行 ClipNear，且两端在同一局域网。若电脑地址变更，手机会自动查找。"
-            else->"请先在电脑点「允许手机取文」。复制成功会替换手机剪贴板，电脑原文保持不变。"
+            Remote.permission==10->"电脑尚未授权。请在电脑选择「仅本次允许取文」或「始终允许此手机」。手机文字仍可粘贴到电脑。"
+            else->permissionLabel(Remote.permission)+"。复制成功会替换手机剪贴板。"
         }
         // Discovery can update the saved IP while the address field is hidden.
         if (paired && !enabled && address.visibility==View.GONE) address.setText(prefs.getString("ip",""))
         scan.visibility=if(!paired && allowed && !busy) View.VISIBLE else View.GONE
         address.visibility=if(enabled || busy) View.GONE else View.VISIBLE
-        fetch.visibility=if(connected) View.VISIBLE else View.GONE
+        fetch.visibility=if(connected && Remote.permission!=10) View.VISIBLE else View.GONE
         retry.visibility=if(enabled && allowed && !online && !Remote.invalid && !Remote.needsNetwork) View.VISIBLE else View.GONE
         permission.visibility=if(allowed) View.GONE else View.VISIBLE
         forget.visibility=if(paired) View.VISIBLE else View.GONE
@@ -245,6 +312,7 @@ class Main : Activity() {
     @Deprecated("Activity result callback")
     override fun onActivityResult(request:Int,result:Int,data:Intent?) {
         super.onActivityResult(request,result,data)
+        if(request==4 && result==RESULT_OK) { data?.data?.let { verifyDownload(it) }; return }
         if(request!=3 || result!=RESULT_OK || busy || paired) return
         val invite=parseInvite(data?.getStringExtra("invite") ?: return) ?: return
         begin(invite)
