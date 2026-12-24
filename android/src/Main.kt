@@ -276,10 +276,10 @@ class Main : Activity() {
     }
     private fun render() {
         val allowed=Settings.canDrawOverlays(this)
-        state.text="●  "+when { busy->"正在配对"; !paired->"尚未配对"; !enabled->"已暂停"; !allowed->"缺少悬浮窗权限"; else->Remote.status }
+        state.text="●  "+when { busy->"正在配对"; !paired->"尚未配对"; !enabled->"已暂停"; !allowed->"缺少悬浮窗权限"; Remote.checkingUsb->"正在检查 USB 连接"; else->Remote.status }
         val online=Remote.online
         val warning=paired && enabled && (!allowed || Remote.invalid || Remote.retrying || Remote.needsNetwork)
-        val connected=enabled && allowed && online
+        val connected=enabled && allowed && online && !Remote.checkingUsb
         state.setTextColor(when { warning->Color.rgb(140,72,10); connected->green; else->subtle })
         state.background=shape(when { warning->Color.rgb(255,241,221); connected->mint; else->Color.rgb(235,240,244) },15)
         heading.text=when {
@@ -301,6 +301,7 @@ class Main : Activity() {
             !allowed->"请允许 ClipNear 显示悬浮窗，返回后将自动尝试连接。"
             Remote.needsNetwork->"可用数据线连接电脑并开启 USB 网络共享，或连接电脑所在的局域网。若未识别共享网卡，可手动输入电脑地址。"
             !online->"确认电脑已运行 ClipNear。使用 USB 共享时若自动查找失败，可手动输入电脑的 USB 网卡地址。"
+            Remote.checkingUsb->"等待配对电脑通过原连接回应，超时后会自动重连。"
             Remote.permission==10->"电脑尚未授权。请在电脑选择「仅本次允许取文」或「始终允许此手机」。手机文字仍可粘贴到电脑。"
             else->permissionLabel(Remote.permission)+"。复制成功会替换手机剪贴板。"
         }

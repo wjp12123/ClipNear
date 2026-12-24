@@ -25,6 +25,7 @@ class Remote : Service() {
         private enum class Phase { STOPPED, CONNECTING, NETWORK, RETRYING, ONLINE, INVALID }
         private var phase=Phase.STOPPED
         val online get() = phase==Phase.ONLINE
+        val checkingUsb get() = online && active?.let { it.probing!=null && it.currentNet?.network==null }==true
         val invalid get() = phase==Phase.INVALID
         val needsNetwork get() = phase==Phase.NETWORK
         val retrying get() = phase==Phase.RETRYING
@@ -78,7 +79,7 @@ class Remote : Service() {
         transfer=SystemClock.elapsedRealtime()
         direction=way
     }
-    private var probing:Socket?=null
+    @Volatile private var probing:Socket?=null
     private fun fetchText() {
         if (!unlocked()) return feedback("请先解锁手机")
         val primary=current ?: return feedback("请先连接电脑")
@@ -177,19 +178,25 @@ class Remote : Service() {
         val last=lastReceived
         if(last==0L) return
         val elapsed=SystemClock.elapsedRealtime()-last
-        if(elapsed>idleTimeout) return reconnect()
-        if(!shouldProbe(version.isNotEmpty(),elapsed,force) || probing!=null) return
         val net=currentNet ?: return
+        if(primary.isClosed || elapsed>idleTimeout ||
+            (net.usb!=null && version.isEmpty() && (force || elapsed>=10000))) {
+            update("正在恢复连接",Phase.CONNECTING)
+            return reconnect()
+        }
+        if(!shouldProbe(version.isNotEmpty(),elapsed,force) || probing!=null) return
         val ip=primary.inetAddress?.hostAddress ?: return
         probing=primary
+        if(net.network==null) sendBroadcast(Intent(STATE).setPackage(packageName))
         // An acknowledgement on a new socket alone cannot prove the old one still works.
         Handler(mainLooper).postDelayed({
-            if(probing===primary) probing=null
+            if(probing!==primary) return@postDelayed
+            probing=null
             if(live && enabled && current===primary && lastReceived==last) {
-                try { primary.close() } catch (_:IOException) {}
-                wake.release()
+                update("电脑未回应，正在重连",Phase.CONNECTING)
+                reconnect()
             }
-        },5000)
+        },if(net.usb!=null) 3000 else 5000)
         Thread({
             runCatching {
                 val creds=credentials()
@@ -308,6 +315,7 @@ class Remote : Service() {
             if (woke) retry.wake()
             val usb=usbLink()
             val network=cm.activeNetwork?.takeIf { cm.getNetworkCapabilities(it)?.let(::usable)==true }
+            val savedUsb=usb?.let { prefs.getString("usb_ip",null)?.takeIf(it::accepts) }
             val manual=usbRequest.getAndSet(null)
             val hosts=linkedSetOf<Pair<Route,String>>()
             next?.takeIf { (path,_) -> (path.usb==null || path.usb==usb) && available(path) }?.let { hosts.add(it) }
@@ -318,17 +326,16 @@ class Remote : Service() {
             } else if(hosts.isEmpty()) {
                 if (usb!=null) {
                     val path=Route(null,usb)
-                    val saved=prefs.getString(path.key,null)?.takeIf(usb::accepts)
-                    if(usb!=previousUsb || retry.discover || woke) {
+                    if((savedUsb==null && (usb!=previousUsb || woke)) || retry.discover) {
                         try {
                             findComputer(path,InetAddress.getByName(usb.broadcast)).forEach { hosts.add(path to it) }
                         } catch (_:Exception) {}
                     }
-                    if(saved!=null) hosts.add(path to saved)
+                    if(savedUsb!=null) hosts.add(path to savedUsb)
                 }
                 if(network!=null) {
                     val path=Route(network)
-                    if(retry.discover && hosts.isEmpty()) {
+                    if(retry.discover) {
                         try {
                             val broadcast=cm.getLinkProperties(network)?.interfaceName?.let { NetworkInterface.getByName(it) }
                                 ?.interfaceAddresses?.firstNotNullOfOrNull { it.broadcast } ?: InetAddress.getByName("255.255.255.255")
@@ -413,6 +420,10 @@ class Remote : Service() {
                                 socket.soTimeout=idleTimeout
                             }
                             lastReceived=SystemClock.elapsedRealtime()
+                            if(probing===current && current!=null) {
+                                probing=null
+                                if(net.network==null) sendBroadcast(Intent(STATE).setPackage(packageName))
+                            }
                             when (command) {
                                 in 10..12 -> {
                                     if(!statusFrame) throw IOException()
@@ -445,6 +456,7 @@ class Remote : Service() {
                     issue=linkIssue(e)
                 } finally {
                     lastReceived=0L
+                    probing=null
                     current=null
                     currentNet=null
                     fetches.cancel()
@@ -457,7 +469,7 @@ class Remote : Service() {
                     wake.tryAcquire(300,TimeUnit.MILLISECONDS)
                     continue
                 }
-                val delay=retry.failed(!power.isInteractive)
+                val delay=retry.failed(!power.isInteractive,savedUsb!=null)
                 update("$issue，${delay} 秒后重试")
                 if (wake.tryAcquire(delay, TimeUnit.SECONDS)) retry.wake()
             }

@@ -6,9 +6,15 @@ class RetryPlan {
     private var asleep=false
     val discover get() = if(asleep && failures>7) failures%6==1 else failures%3==1
 
-    fun failed(screenOff:Boolean=false): Long {
+    fun failed(screenOff:Boolean=false,knownUsb:Boolean=false): Long {
         asleep=screenOff
-        val seconds=(1L shl failures.coerceAtMost(7)).coerceAtMost(if(screenOff) 120L else 30L)
+        val cap=when {
+            knownUsb && screenOff -> 15L
+            knownUsb -> 5L
+            screenOff -> 120L
+            else -> 30L
+        }
+        val seconds=(1L shl failures.coerceAtMost(7)).coerceAtMost(cap)
         failures++
         return seconds
     }
@@ -19,15 +25,16 @@ class RetryPlan {
 // Try the newest protocol twice before falling back on a pinned peer closing the handshake.
 // Never inherit a downgrade across established sessions.
 class SessionPlan {
-    private val modes=intArrayOf(7,7,6,5,2)
-    private var index=0
+    // Once this desktop has answered a v7 hello, tolerate two more transient closes.
+    private val modes=intArrayOf(7,7,7,7,6,5,2)
+    private var index=2
     val kind get()=modes[index]
     fun rejected():Boolean {
         if(index==modes.lastIndex) return false
         index++
         return true
     }
-    fun connected() { index=0 }
+    fun connected() { index=if(kind==7) 0 else 2 }
 }
 
 fun permissionLabel(code:Int) = when(code) {
