@@ -1,6 +1,11 @@
 package app.clipnear
 
 fun main() {
+    val missing=RetryPlan()
+    check(List(5){missing.networkWait(false)}==listOf(3L,10L,30L,900L,900L))
+    check(missing.networkWait(true)==3L)
+    missing.networkFound()
+    check(missing.networkWait(false)==3L)
     val usbSession=SessionPlan()
     check(usbSession.start(false)==7)
     check(usbSession.start(true)==9)

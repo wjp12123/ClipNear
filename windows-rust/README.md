@@ -1,10 +1,12 @@
-# ClipNear Windows 0.2.0-rc4
+# ClipNear Windows 0.3.0-test5
 
-Windows 10/11 x64，原生 Win32 窗口和托盘。对接 Android 0.2.0-rc4，兼容 Android 0.1.2，协议和本地配对格式与旧 Windows 版兼容。首次启动请直接运行 ClipNear.exe。单击托盘图标打开面板，右键管理自启动或退出。
+Windows 10/11 x64，原生 Win32 窗口和托盘。对接 Android 0.3.0-test5，兼容 Android 0.1.2，协议和本地配对格式与旧 Windows 版兼容。首次启动请直接运行 ClipNear.exe。单击托盘图标打开面板，右键管理自启动或退出。
 
 ## 构建
 
 在本目录使用 x64 Visual Studio 开发者 PowerShell，安装 Rust stable MSVC、C++ 构建工具和 Windows SDK，确保 rc.exe 在 PATH 中，或通过 RC_EXE 指定。发布时可运行下列命令隐藏构建机目录。示例使用 PowerShell 7。
+
+需要支持从已配对电脑更新手机时，先构建并验证同版本、同构建号的签名 APK。在下列命令前执行 `$env:CLIPNEAR_APK=(Resolve-Path '实际目录/ClipNear.apk').Path`。未设置时生成不内置 APK 的电脑端。构建后通过「本地诊断」确认是否内置。
 
 ```powershell
 $env:CARGO_ENCODED_RUSTFLAGS = @('-C','target-feature=+crt-static','--remap-path-prefix',"$HOME=/build/user") -join [char]31

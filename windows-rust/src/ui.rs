@@ -37,7 +37,7 @@ const REPLY: u32 = WM_APP + 5;
 const RESTORE: u32 = WM_APP + 6;
 const TRAY_ACTION: u32 = WM_APP + 7;
 pub const OPEN: u32 = WM_APP + 8;
-pub const TITLE: *const u16 = w!("ClipNear  ·  Rust 0.3.0-test4");
+pub const TITLE: *const u16 = w!("ClipNear  ·  Rust 0.3.0-test5");
 static TASKBAR: OnceLock<u32> = OnceLock::new();
 const RUN: *const u16 = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 fn wide(s: &str) -> Vec<u16> {

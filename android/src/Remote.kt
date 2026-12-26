@@ -25,7 +25,12 @@ class Remote : Service() {
         private enum class Phase { STOPPED, CONNECTING, NETWORK, RETRYING, ONLINE, INVALID }
         private var phase=Phase.STOPPED
         val online get() = phase==Phase.ONLINE
-        val checkingUsb get() = online && active?.let { it.probing!=null && it.currentNet?.network==null }==true
+        val checking get() = online && active?.probing!=null
+        fun diagnose() {
+            val r=active ?: return
+            if(version.isEmpty()) r.feedback("旧版电脑不支持检测连接")
+            else r.checkConnection(force=true,manual=true)
+        }
         val invalid get() = phase==Phase.INVALID
         val needsNetwork get() = phase==Phase.NETWORK
         val retrying get() = phase==Phase.RETRYING
@@ -41,12 +46,30 @@ class Remote : Service() {
             val transfer=if(r.transfer==0L) "暂无" else "${r.direction} · ${(now-r.transfer)/1000} 秒前"
             val link=r.currentNet?.label ?: if(r.usbDetected) "已检测到 USB 网卡" else "未检测到 USB 网卡"
             val standby=if(r.usbSession) " · 支持熄屏待机" else ""
-            return "$status\n$link$standby\nWindows ${version.ifEmpty { "未知" }}\n在线 ${uptime/60} 分 ${uptime%60} 秒 · 已重连 ${r.reconnects} 次\n最近传输  $transfer\n最近断线  ${r.lastIssue}\n\n仅统计本次服务运行，不保存文字。"
+            return "$status\n$link$standby\nWindows ${version.ifEmpty { "未知" }}\n在线 ${uptime/60} 分 ${uptime%60} 秒 · 已重连 ${r.reconnects} 次\n最近传输  $transfer\n最近断线  ${r.lastIssue}\n\n最近连接事件\n${r.events.joinToString("\n").ifEmpty { "暂无" }}\n\n仅统计本次服务运行，不保存文字。"
         }
         private const val RETRY = "app.clipnear.RETRY"
         private const val STOP = "app.clipnear.STOP"
         // Only accessed on the main thread by the activity, tile and service lifecycle.
-        private var active: Remote? = null
+        @Volatile private var active: Remote? = null
+        fun localUpdate(expected:Release?=null,output:OutputStream?=null):Release? {
+            val r=checkNotNull(active)
+            val primary=checkNotNull(r.current)
+            val path=checkNotNull(r.currentNet)
+            val ip=checkNotNull(primary.inetAddress?.hostAddress)
+            fun validate()=check(r.live && r.enabled && r.current===primary && !primary.isClosed &&
+                r.currentNet==path && r.available(path) && r.unlocked())
+            validate()
+            val creds=r.credentials()
+            try {
+                return connect(ip,creds.copyOfRange(0,32),path) { validate() }.use { socket ->
+                    validate()
+                    socket.outputStream.write(if(expected==null) 10 else 11)
+                    socket.outputStream.write(creds,32,32)
+                    readLocalUpdate(socket.inputStream,expected,output).also { validate() }
+                }
+            } finally { creds.fill(0) }
+        }
         fun fetch(ctx: Context) {
             val service=active
             if (service==null || !ctx.enabled || !online) {
@@ -71,6 +94,11 @@ class Remote : Service() {
         }
     }
     private val fetches=FetchSlot()
+    private val events=ArrayDeque<String>()
+    private fun recordEvent(text:String) {
+        if(events.size==6) events.removeLast()
+        events.addFirst(android.text.format.DateFormat.format("HH:mm:ss",System.currentTimeMillis()).toString()+"  "+text)
+    }
     private var since=0L
     private var reconnects=0
     private var lastIssue="暂无"
@@ -168,6 +196,7 @@ class Remote : Service() {
                 if(live && enabled && usbSession) {
                     val socket=current ?: return
                     val path=currentNet ?: return
+                    recordEvent("熄屏，通知电脑待机")
                     probing=null
                     requestHeartbeat(socket,path)
                 }
@@ -181,7 +210,10 @@ class Remote : Service() {
             }
         }
     }
-    private fun checkConnection(force:Boolean=false) {
+    private var probeId=0L
+    private var probeStarted=0L
+    private var manualProbe=false
+    private fun checkConnection(force:Boolean=false,manual:Boolean=false) {
         val primary=current ?: return wake.release()
         val last=lastReceived
         if(last==0L) return
@@ -194,17 +226,29 @@ class Remote : Service() {
         }
         if(!shouldProbe(version.isNotEmpty(),elapsed,force,idleTimeout==0) || probing!=null) return
         probing=primary
-        if(net.network==null) sendBroadcast(Intent(STATE).setPackage(packageName))
+        manualProbe=manual
+        val id=++probeId
+        probeStarted=SystemClock.elapsedRealtime()
+        recordEvent(if(idleTimeout==0) "唤醒，验证原连接" else "正在验证原连接")
+        sendBroadcast(Intent(STATE).setPackage(packageName))
         // An acknowledgement on a new socket alone cannot prove the old one still works.
         Handler(mainLooper).postDelayed({
-            if(probing!==primary) return@postDelayed
+            if(probeId!=id || probing!==primary) return@postDelayed
             probing=null
-            if(live && enabled && current===primary && lastReceived==last) {
+            if(live && enabled && current===primary && lastReceived!=last) {
+                reportProbe(lastReceived)
+            } else if(live && enabled && current===primary) {
                 update("电脑未回应，正在重连",Phase.CONNECTING)
                 reconnect()
             }
         },if(net.usb!=null) 3000 else 5000)
         requestHeartbeat(primary,net)
+    }
+    private fun reportProbe(received:Long) {
+        val text="原连接正常 · ${(received-probeStarted).coerceAtLeast(0)} ms"
+        recordEvent(text)
+        if(manualProbe) feedback(text)
+        sendBroadcast(Intent(STATE).setPackage(packageName))
     }
     private fun requestHeartbeat(primary:Socket,net:Route) {
         val ip=primary.inetAddress?.hostAddress ?: return
@@ -245,8 +289,12 @@ class Remote : Service() {
                 if(next==Phase.ONLINE && phase!=Phase.ONLINE) {
                     if(since!=0L) reconnects++
                     since=SystemClock.elapsedRealtime()
+                    recordEvent(text)
                 }
-                if(next!=Phase.ONLINE && phase==Phase.ONLINE) lastIssue=text.substringBefore("，")
+                if(next!=Phase.ONLINE && phase==Phase.ONLINE) {
+                    lastIssue=text.substringBefore("，")
+                    recordEvent(lastIssue)
+                }
                 permission=grant
                 version=pcVersion
                 phase=next
@@ -362,9 +410,10 @@ class Remote : Service() {
                 currentNet=null
                 update("等待 USB 共享或局域网",Phase.NETWORK)
                 retry.wake()
-                if(live) wake.tryAcquire(15,TimeUnit.MINUTES)
+                if(live && wake.tryAcquire(retry.networkWait(woke),TimeUnit.SECONDS)) retry.networkFound()
                 continue
             }
+            retry.networkFound()
             var negotiate=false
             var issue=if(usb!=null) "USB 未发现电脑" else "连接中断"
             for ((net,ip) in hosts) {
@@ -434,9 +483,15 @@ class Remote : Service() {
                                 socket.soTimeout=idleTimeout
                             }
                             lastReceived=SystemClock.elapsedRealtime()
-                            if(probing===current && current!=null) {
-                                probing=null
-                                if(net.network==null) sendBroadcast(Intent(STATE).setPackage(packageName))
+                            val checked=probing
+                            if(checked!=null && checked===current) {
+                                val received=lastReceived
+                                Handler(mainLooper).post {
+                                    if(live && probing===checked && received>=probeStarted) {
+                                        probing=null
+                                        reportProbe(received)
+                                    }
+                                }
                             }
                             when (command) {
                                 in 10..12 -> {

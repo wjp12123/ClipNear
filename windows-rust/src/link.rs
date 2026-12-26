@@ -20,6 +20,8 @@ use windows_sys::Win32::{
     System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects},
 };
 use zeroize::Zeroizing;
+pub const BUILD: u32 = 14;
+const APK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ClipNear.apk"));
 type Tls = StreamOwned<ServerConnection, TcpStream>;
 pub type Reply = Result<String, &'static str>;
 type Callback = Box<dyn FnOnce(Reply) + Send>;
@@ -379,7 +381,12 @@ impl Link {
             .last_transfer
             .map(|(t, way)| format!("{} · {} 秒前", way, t.elapsed().as_secs()))
             .unwrap_or_else(|| "暂无".into());
-        format!("Windows {}  ·  Android {}\n{}  ·  已重连 {} 次\n最近传输  {}\n最近断线  {}\n\n仅统计本次运行，不保存文字。",env!("CARGO_PKG_VERSION"),st.version.as_deref().unwrap_or("未知"),duration,st.reconnects,transfer,st.last_issue.unwrap_or("暂无"))
+        let package = if APK.is_empty() {
+            "未内置"
+        } else {
+            env!("CARGO_PKG_VERSION")
+        };
+        format!("Windows {}  ·  Android {}\n手机更新包  {package}\n{}  ·  已重连 {} 次\n最近传输  {}\n最近断线  {}\n\n仅统计本次运行，不保存文字。",env!("CARGO_PKG_VERSION"),st.version.as_deref().unwrap_or("未知"),duration,st.reconnects,transfer,st.last_issue.unwrap_or("暂无"))
     }
     pub fn pasted(&self, peer: &Arc<Peer>) {
         let mut st = self.state.lock().unwrap();
@@ -476,7 +483,7 @@ impl Link {
             (self.changed)();
             return result;
         }
-        if !matches!(kind, 2 | 3 | 5..=9) {
+        if !matches!(kind, 2 | 3 | 5..=11) {
             return Err(error());
         }
         let model = if matches!(kind, 5..=7 | 9) {
@@ -520,6 +527,36 @@ impl Link {
             let mut st = self.state.lock().unwrap();
             if !st.phone.is_some_and(|v| bool::from(v.ct_eq(&digest))) {
                 return Err(error());
+            }
+            if matches!(kind, 10 | 11) {
+                let source = s.sock.peer_addr()?.ip();
+                let active = st.peer.clone().filter(|p| {
+                    st.version.is_some() && p.socket.peer_addr().is_ok_and(|a| a.ip() == source)
+                });
+                drop(st);
+                let Some(active) = active.filter(|_| !APK.is_empty()) else {
+                    return s.write_all(&[8]);
+                };
+                let version = env!("CARGO_PKG_VERSION").as_bytes();
+                let digest = hash(APK)?;
+                s.write_all(&[5])?;
+                s.write_all(&BUILD.to_be_bytes())?;
+                s.write_all(&[version.len() as u8])?;
+                s.write_all(version)?;
+                s.write_all(&(APK.len() as u32).to_be_bytes())?;
+                s.write_all(&digest)?;
+                if kind == 11 {
+                    let started = Instant::now();
+                    for part in APK.chunks(32768) {
+                        if started.elapsed() > Duration::from_secs(30)
+                            || !self.state.lock().unwrap().current(&active)
+                        {
+                            return Err(error());
+                        }
+                        s.write_all(part)?;
+                    }
+                }
+                return s.flush();
             }
             if kind == 8 {
                 // A phone wake must get a response on the original connection.

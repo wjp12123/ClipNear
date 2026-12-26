@@ -2,6 +2,12 @@ package app.clipnear
 
 // Owned by the link thread. A wake after a failure should not inherit a long backoff.
 class RetryPlan {
+    private var missing=0
+    fun networkWait(reset:Boolean):Long {
+        if(reset) missing=0
+        return when(missing++) { 0->3L; 1->10L; 2->30L; else->900L }
+    }
+    fun networkFound() { missing=0 }
     private var failures=0
     private var asleep=false
     val discover get() = if(asleep && failures>7) failures%6==1 else failures%3==1

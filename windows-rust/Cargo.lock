@@ -155,7 +155,7 @@ dependencies = [
 
 [[package]]
 name = "clipnear-rust"
-version = "0.3.0-test4"
+version = "0.3.0-test5"
 dependencies = [
  "p12-keystore",
  "qrcodegen",

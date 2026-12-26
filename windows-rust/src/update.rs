@@ -2,7 +2,7 @@ use super::*;
 use std::{ffi::OsString, io::Read, os::windows::ffi::OsStringExt};
 use windows_sys::Win32::{Networking::WinHttp::*, UI::Controls::Dialogs::*};
 
-const BUILD: u32 = 13;
+use crate::link::BUILD;
 const ERROR: &str = "检查失败，请检查网络或稍后再试。";
 const INVALID: &str = "更新清单格式不正确，请稍后重试。";
 
@@ -234,7 +234,7 @@ mod tests {
     #[test]
     fn manifest_and_integrity() {
         let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
-        let data = format!("14\n0.2.0\n更新说明\n{digest}\n{digest}\n");
+        let data = format!("15\n0.2.0\n更新说明\n{digest}\n{digest}\n");
         let r = parse(data.as_bytes()).unwrap();
         assert!(r.code > BUILD && matches(b"abc", &r.digest) && !matches(b"abd", &r.digest));
         for invalid in [

@@ -106,7 +106,7 @@ class Main : Activity() {
         }
         card.place(permission,12,49)
         retry=button("立即重试",true) {
-            Remote.start(this,retry=true)
+            if(Remote.online) Remote.diagnose() else Remote.start(this,retry=true)
             retry.isEnabled=false
             retry.postDelayed({ retry.isEnabled=true },2000)
         }
@@ -167,7 +167,14 @@ class Main : Activity() {
             AlertDialog.Builder(this).setTitle("本地诊断").setMessage("Android $local\n"+Remote.diagnostics())
                 .setPositiveButton("关闭",null).show()
         },LinearLayout.LayoutParams(0,dp(48),1f))
-        updateButton=button("检查更新") { checkUpdates() }
+        updateButton=button("检查更新") {
+            AlertDialog.Builder(this).setTitle("选择更新来源")
+                .setItems(arrayOf("已配对的电脑 · 无需互联网","Gitee · 在线发布版")) { _,i ->
+                    if(i==0 && !Remote.online) feedback("请先连接已配对的电脑")
+                    else checkUpdates(i==0)
+                }
+                .setNegativeButton("取消",null).show()
+        }
         tools.addView(updateButton,
             LinearLayout.LayoutParams(0,dp(48),1f).apply { leftMargin=dp(10) })
         body.place(tools,12)
@@ -191,39 +198,46 @@ class Main : Activity() {
     private lateinit var updateButton:Button
     private var checkingRelease=false
     private var expectedDigest:String?=null
-    private fun checkUpdates() {
+    private fun checkUpdates(local:Boolean) {
         if(checkingRelease) return
         checkingRelease=true
         expectedDigest=null
         feedback("正在检查更新")
         Thread {
-            val result=runCatching { checkRelease() }
+            val result=runCatching { if(local) Remote.localUpdate() else checkRelease() }
             runOnUiThread {
                 checkingRelease=false
                 if(isFinishing || isDestroyed) return@runOnUiThread
                 val release=result.getOrNull()
                 if(release==null) {
-                    feedback(if(result.isSuccess) "尚未发布更新清单" else "无法检查更新，请检查网络或稍后再试")
+                    feedback(when {
+                        local && result.isSuccess -> "电脑未内置安装包，可改用 Gitee"
+                        local -> "电脑未响应，请确认已连接且电脑端支持本地更新（test5 起）"
+                        result.isSuccess -> "尚未发布更新清单"
+                        else -> "无法检查更新，请检查网络或稍后再试"
+                    })
                     return@runOnUiThread
                 }
                 expectedDigest=release.digest
-                val newer=release.code>packageManager.getPackageInfo(packageName,0).longVersionCode
+                val installed=packageManager.getPackageInfo(packageName,0)
+                val newer=release.code>installed.longVersionCode
+                val source=if(local) "已配对的电脑" else "Gitee"
                 val dialog=AlertDialog.Builder(this)
                     .setTitle(if(newer) "发现新版 ${release.version}" else "未发现更高版本")
-                    .setMessage("发布版本 ${release.version}\n${release.notes}\n\n从 Gitee 下载并自动校验。安装前会请你确认。")
+                    .setMessage("当前版本 ${installed.versionName}\n$source · ${release.version}\n${release.notes}\n\n下载后自动校验，安装前会请你确认。")
                     .setNegativeButton("关闭",null)
-                if(newer) dialog.setPositiveButton("下载并安装") { _,_ -> installUpdate(release) }
+                if(newer) dialog.setPositiveButton("下载并安装") { _,_ -> installUpdate(release,local) }
                 dialog.show()
             }
         }.start()
     }
-    private fun installUpdate(release:Release) {
+    private fun installUpdate(release:Release,local:Boolean) {
         if(checkingRelease) return
         checkingRelease=true
         updateButton.text="正在下载并校验…"
         updateButton.isEnabled=false
         Thread {
-            val result=runCatching { fetchUpdate(release) }
+            val result=runCatching { fetchUpdate(release,local) }
             runOnUiThread {
                 checkingRelease=false
                 if(isFinishing || isDestroyed) return@runOnUiThread
@@ -300,10 +314,10 @@ class Main : Activity() {
     }
     private fun render() {
         val allowed=Settings.canDrawOverlays(this)
-        state.text="●  "+when { busy->"正在配对"; !paired->"尚未配对"; !enabled->"已暂停"; !allowed->"缺少悬浮窗权限"; Remote.checkingUsb->"正在检查 USB 连接"; else->Remote.status }
+        state.text="●  "+when { busy->"正在配对"; !paired->"尚未配对"; !enabled->"已暂停"; !allowed->"缺少悬浮窗权限"; Remote.checking->"正在检查连接"; else->Remote.status }
         val online=Remote.online
         val warning=paired && enabled && (!allowed || Remote.invalid || Remote.retrying || Remote.needsNetwork)
-        val connected=enabled && allowed && online && !Remote.checkingUsb
+        val connected=enabled && allowed && online && !Remote.checking
         state.setTextColor(when { warning->Color.rgb(140,72,10); connected->green; else->subtle })
         state.background=shape(when { warning->Color.rgb(255,241,221); connected->mint; else->Color.rgb(235,240,244) },15)
         heading.text=when {
@@ -325,7 +339,7 @@ class Main : Activity() {
             !allowed->"请允许 ClipNear 显示悬浮窗，返回后将自动尝试连接。"
             Remote.needsNetwork->"可用数据线连接电脑并开启 USB 网络共享，或连接电脑所在的局域网。若未识别共享网卡，可手动输入电脑地址。"
             !online->"确认电脑已运行 ClipNear。使用 USB 共享时若自动查找失败，可手动输入电脑的 USB 网卡地址。"
-            Remote.checkingUsb->"等待配对电脑通过原连接回应，超时后会自动重连。"
+            Remote.checking->"等待配对电脑通过原连接回应，超时后会自动重连。"
             Remote.permission==10->"电脑尚未授权。请在电脑选择「仅本次允许取文」或「始终允许此手机」。手机文字仍可粘贴到电脑。"
             else->permissionLabel(Remote.permission)+"。复制成功会替换手机剪贴板。"
         }
@@ -334,8 +348,9 @@ class Main : Activity() {
         scan.visibility=if(!paired && allowed && !busy) View.VISIBLE else View.GONE
         address.visibility=if(enabled || busy) View.GONE else View.VISIBLE
         fetch.visibility=if(connected && Remote.permission!=10) View.VISIBLE else View.GONE
-        retry.visibility=if(enabled && allowed && !online && !Remote.invalid) View.VISIBLE else View.GONE
-        usb.visibility=retry.visibility
+        retry.visibility=if(enabled && allowed && !Remote.invalid && !Remote.checking) View.VISIBLE else View.GONE
+        retry.text=if(online) "检测连接" else "立即重试"
+        usb.visibility=if(online) View.GONE else retry.visibility
         permission.visibility=if(allowed) View.GONE else View.VISIBLE
         forget.visibility=if(paired) View.VISIBLE else View.GONE
         primary.text=when { busy && confirm==null->"取消连接"; busy->"正在确认配对"; !paired->"使用地址配对"; enabled->"暂停远程粘贴"; else->"启用远程粘贴" }

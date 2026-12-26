@@ -144,16 +144,40 @@ class Compare {
     static SslStream Modern(int expected,byte kind=7){
         var s=NamedConnect(kind);
         int n=s.ReadByte();
-        Check(n>0 && n<=32 && Encoding.ASCII.GetString(new BinaryReader(s).ReadBytes(n))=="0.3.0-test4","desktop version");
+        Check(n>0 && n<=32 && Encoding.ASCII.GetString(new BinaryReader(s).ReadBytes(n))=="0.3.0-test5","desktop version");
         Check(s.ReadByte()==expected,"initial grant");
         return s;
     }
+    static void LocalUpdate(){
+        Check(Rejected(10,new byte[32]) && Rejected(11,new byte[32]),"unknown phone update denied");
+        var file=Environment.GetEnvironmentVariable("CLIPNEAR_APK");
+        foreach(byte kind in new byte[]{10,11}){
+            using(var s=Open()){
+                s.Write(new byte[]{kind}.Concat(token).ToArray(),0,33);
+                if(String.IsNullOrEmpty(file)){Check(s.ReadByte()==8,"no bundled APK");continue;}
+                var reader=new BinaryReader(s);
+                Check(reader.ReadByte()==5 && IPAddress.NetworkToHostOrder(reader.ReadInt32())==14,"update code");
+                Check(Encoding.ASCII.GetString(reader.ReadBytes(reader.ReadByte()))=="0.3.0-test5","update name");
+                int size=IPAddress.NetworkToHostOrder(reader.ReadInt32());
+                var apk=File.ReadAllBytes(file);
+                Check(size==apk.Length && size<=16*1024*1024,"update size");
+                using(var sha=SHA256.Create())Check(sha.ComputeHash(apk).SequenceEqual(reader.ReadBytes(32)),"update digest");
+                if(kind==11) Check(reader.ReadBytes(size).SequenceEqual(apk),"exact update download");
+            }
+        }
+        Console.WriteLine(String.IsNullOrEmpty(file) ? "PASS no bundled APK" : "PASS paired update check and download without clipboard permission");
+    }
     static void UsbSleep(){
+        using(var offline=Open()){
+            offline.Write(new byte[]{11}.Concat(token).ToArray(),0,33);
+            Check(offline.ReadByte()==8,"no update without primary");
+        }
         using(var s=Modern(10,9)){
             Check(s.ReadByte()==10,"USB initial status");
             s.WriteByte(9);
             for(int i=0;i<50 && Ask("sleep")!="yes";i++)Thread.Sleep(20);
             Check(Ask("sleep")=="yes","USB sleep entered");
+            LocalUpdate();
             Check(Ask("allow")=="ok","grant while sleeping");
             Thread.Sleep(66000);
             Check(Ask("sleep")=="yes" && Ask("health")=="online","survived former idle timeout");

@@ -9,10 +9,12 @@ import java.io.File
 
 const val APK_TYPE="application/vnd.android.package-archive"
 
-fun Context.fetchUpdate(release:Release):Uri {
+fun Context.fetchUpdate(release:Release,local:Boolean):Uri {
     val file=File.createTempFile("clipnear-", ".apk",cacheDir)
     try {
-        file.outputStream().use { downloadPackage(release,it) }
+        file.outputStream().use {
+            if(local) Remote.localUpdate(release,it) else downloadPackage(release,it)
+        }
         val flags=PackageManager.GET_SIGNING_CERTIFICATES
         val installed=packageManager.getPackageInfo(packageName,flags)
         val candidate=requireNotNull(packageManager.getPackageArchiveInfo(file.path,flags))

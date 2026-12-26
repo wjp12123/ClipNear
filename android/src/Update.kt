@@ -23,6 +23,30 @@ fun parseRelease(data:ByteArray):Release {
     return Release(code,lines[1],lines[2],lines[4])
 }
 
+// Separate authenticated connections for metadata and the explicitly requested download.
+fun readLocalUpdate(stream:InputStream,expected:Release?=null,output:java.io.OutputStream?=null):Release? {
+    val input=java.io.DataInputStream(stream)
+    when(input.readUnsignedByte()) {
+        8 -> { check(expected==null); return null }
+        5 -> Unit
+        else -> error("Unexpected update response")
+    }
+    val code=input.readInt()
+    val n=input.readUnsignedByte()
+    require(code>0 && n in 1..32)
+    val version=ByteArray(n).also { input.readFully(it) }.decodeToString()
+    require(version.matches(Regex("[a-zA-Z0-9.-]+")))
+    val size=input.readInt()
+    require(size in 1..16*1024*1024)
+    val digest=ByteArray(32).also { input.readFully(it) }.joinToString("") { "%02x".format(it) }
+    val release=Release(code,version,"电脑内置安装包 · ${(size+1023)/1024} KiB",digest)
+    if(expected!=null) {
+        require(release==expected && output!=null)
+        require(verifyPackage(input,digest,output,size))
+    }
+    return release
+}
+
 private const val BASE="https://gitee.com/wjp23/ClipNear/raw/main/"
 
 internal fun checkedRedirect(source:URI,location:String):URI {
@@ -70,13 +94,16 @@ fun downloadPackage(release:Release,output:java.io.OutputStream) {
     require(fetch("ClipNear.apk") { verifyPackage(it,release.digest,output) }==true)
 }
 
-fun verifyPackage(stream:InputStream,expected:String,output:java.io.OutputStream?=null):Boolean {
+fun verifyPackage(stream:InputStream,expected:String,output:java.io.OutputStream?=null,length:Int?=null):Boolean {
     val hash=MessageDigest.getInstance("SHA-256")
     val buffer=ByteArray(8192)
     var size=0
-    while(true) {
-        val n=stream.read(buffer)
-        if(n<0) break
+    while(length==null || size<length) {
+        val n=stream.read(buffer,0,minOf(buffer.size,(length ?: Int.MAX_VALUE)-size))
+        if(n<0) {
+            if(length!=null) return false
+            break
+        }
         size+=n
         if(size>16*1024*1024) return false
         hash.update(buffer,0,n)
