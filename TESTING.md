@@ -1,5 +1,11 @@
 # ClipNear 验证记录
 
+## Android 0.3.0-test3 · 本地测试
+
+- 6 组 JVM 测试通过，覆盖 Gitee 跳转限制、下载内容校验、包名、签名比对结果和版本判断。用更新代码匿名读取公开的 test2 清单并下载 APK，与签名产物逐字节一致。尚未在关闭代理的手机上验证访问速度或可达性。
+- test3 构建号 12，APK 对齐与验签通过，签名与 test2 相同。仅增加 REQUEST_INSTALL_PACKAGES。使用[系统下载目录](https://developer.android.com/training/data-storage/shared/media)保留校验通过的安装包，由[系统安装程序](https://developer.android.com/reference/android/Manifest.permission#REQUEST_INSTALL_PACKAGES)请求用户确认。
+- 未上传。待真机验证首次手动覆盖安装、存在更高版本时的完整升级、拒绝和允许安装、取消后从下载目录继续安装及配对保留。
+
 ## Android 0.3.0-test2 · 2026-12-25
 
 - 缩短已知 USB 电脑重试间隔，增加检查状态和已验证新版协议的重试次数。6 组 JVM 测试、APK 签名、对齐、权限、二维码和下载校验通过。versionCode 11。尚未验证真机熄屏恢复。

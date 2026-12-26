@@ -73,7 +73,7 @@ RC4 主连接类型 7 在设备名后交换长度前缀版本号，电脑随后�
 
 手机先尝试上次地址，失败后按需进行局域网发现。网络可用时退避从 1 秒开始，亮屏上限 30 秒，熄屏上限 120 秒。熄屏连续失败超过 7 次后，发现广播由每 3 次尝试一次降到每 6 次一次。没有可用局域网时主要等待网络回调和唤醒，另每 15 分钟复查一次。
 
-更新检查读取 GitHub 的 wjp12123/ClipNear 主分支 UPDATE.txt。构建时将安卓 versionCode 和 windows-rust/src/update.rs 的 BUILD 同步递增。发布清单为 UTF-8 纯文本，五行依次为构建号、版本、单行发布说明、ClipNear.exe 和 ClipNear.apk 的 SHA-256 十六进制值。打包后按最终签名产物更新清单及 SHA256SUMS.txt，与安装包一起提交。不要把开发分支当作公开更新源。
+手机端 test3 从 Gitee 的 wjp23/ClipNear 主分支读取 UPDATE.txt 和 ClipNear.apk，仅允许一次 HTTPS 跳转到 raw.giteeusercontent.com 下的相同路径。Windows 和旧手机端读取 GitHub 的 wjp12123/ClipNear 主分支 UPDATE.txt。两端共同发布时同步递增安卓 versionCode 与 windows-rust/src/update.rs 的 BUILD。发布清单为 UTF-8 纯文本，五行依次为构建号、版本、单行发布说明、ClipNear.exe 和 ClipNear.apk 的 SHA-256 十六进制值。打包后按最终签名产物更新清单及 SHA256SUMS.txt，与安装包一起提交。不要把开发分支当作公开更新源。
 
 Android 17 上面向 API 37 构建时需要重新适配本地网络权限。本版目标 API 36。
 

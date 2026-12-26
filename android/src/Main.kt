@@ -167,7 +167,8 @@ class Main : Activity() {
             AlertDialog.Builder(this).setTitle("本地诊断").setMessage("Android $local\n"+Remote.diagnostics())
                 .setPositiveButton("关闭",null).show()
         },LinearLayout.LayoutParams(0,dp(48),1f))
-        tools.addView(button("检查更新") { checkUpdates() },
+        updateButton=button("检查更新") { checkUpdates() }
+        tools.addView(updateButton,
             LinearLayout.LayoutParams(0,dp(48),1f).apply { leftMargin=dp(10) })
         body.place(tools,12)
         val guide=section()
@@ -187,6 +188,7 @@ class Main : Activity() {
         else @Suppress("DEPRECATION") registerReceiver(changes,IntentFilter(Remote.STATE))
         render()
     }
+    private lateinit var updateButton:Button
     private var checkingRelease=false
     private var expectedDigest:String?=null
     private fun checkUpdates() {
@@ -208,14 +210,36 @@ class Main : Activity() {
                 val newer=release.code>packageManager.getPackageInfo(packageName,0).longVersionCode
                 val dialog=AlertDialog.Builder(this)
                     .setTitle(if(newer) "发现新版 ${release.version}" else "未发现更高版本")
-                    .setMessage("发布版本 ${release.version}\n${release.notes}\n\n下载后，可点「校验安装包」选择 APK 核对 SHA-256。")
+                    .setMessage("发布版本 ${release.version}\n${release.notes}\n\n从 Gitee 下载并自动校验。安装前会请你确认。")
                     .setNegativeButton("关闭",null)
-                if(newer) dialog.setPositiveButton("打开下载链接") { _,_ ->
-                    val url=Uri.parse("https://github.com/wjp12123/ClipNear/raw/refs/heads/main/ClipNear.apk")
-                    try { startActivity(Intent(Intent.ACTION_VIEW,url)) }
-                    catch (_:ActivityNotFoundException) { feedback("未找到可用浏览器") }
-                }
+                if(newer) dialog.setPositiveButton("下载并安装") { _,_ -> installUpdate(release) }
                 dialog.show()
+            }
+        }.start()
+    }
+    private fun installUpdate(release:Release) {
+        if(checkingRelease) return
+        checkingRelease=true
+        updateButton.text="正在下载并校验…"
+        updateButton.isEnabled=false
+        Thread {
+            val result=runCatching { fetchUpdate(release) }
+            runOnUiThread {
+                checkingRelease=false
+                if(isFinishing || isDestroyed) return@runOnUiThread
+                updateButton.text="检查更新"
+                updateButton.isEnabled=true
+                val uri=result.getOrNull()
+                if(uri==null) {
+                    val reason=if(result.exceptionOrNull() is IllegalArgumentException)
+                        "安装包校验失败，已停止安装。请重新检查更新。" else "下载失败，请检查网络和剩余空间后重试。"
+                    feedback(reason)
+                    return@runOnUiThread
+                }
+                val install=Intent(Intent.ACTION_VIEW).setDataAndType(uri,APK_TYPE)
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                try { startActivity(install) }
+                catch (_:RuntimeException) { feedback("安装包已校验，请在系统下载目录打开") }
             }
         }.start()
     }
@@ -223,7 +247,7 @@ class Main : Activity() {
     private fun choosePackage() {
         if(expectedDigest==null) return feedback("请先检查更新，获取对应版本的校验值")
         val picker=Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
-            .setType("application/vnd.android.package-archive")
+            .setType(APK_TYPE)
         try { startActivityForResult(picker,4) }
         catch (_:ActivityNotFoundException) { feedback("未找到文件选择器") }
     }
