@@ -134,6 +134,7 @@ struct State {
     peer: Option<Arc<Peer>>,
     pending: Option<(Instant, Callback)>,
     checking: bool,
+    usb_sleep: bool,
     timed_out: bool,
 }
 impl State {
@@ -163,6 +164,7 @@ impl State {
             p.signal();
         }
         self.checking = false;
+        self.usb_sleep = false;
         self.timed_out = false;
         if let Some((_, done)) = self.pending.take() {
             done(Err("连接已中断，请重试"))
@@ -178,6 +180,7 @@ pub struct View {
     pub online: bool,
     pub persistent: bool,
     pub checking: bool,
+    pub usb_sleep: bool,
     pub timed_out: bool,
     pub paired: bool,
     pub waiting: bool,
@@ -275,6 +278,7 @@ impl Link {
             online: st.peer.is_some(),
             persistent: st.persistent,
             checking: st.checking,
+            usb_sleep: st.usb_sleep,
             timed_out: st.timed_out,
             model: st.model.clone(),
             confirming: st.pairing.is_some(),
@@ -352,7 +356,7 @@ impl Link {
         st.share = allow;
         st.persistent = allow && persistent;
         st.grant = st.grant.wrapping_add(1);
-        if st.version.is_some() {
+        if st.version.is_some() && !st.usb_sleep {
             if let Some(peer) = st.peer.as_ref() {
                 peer.signal();
             }
@@ -472,10 +476,10 @@ impl Link {
             (self.changed)();
             return result;
         }
-        if !matches!(kind, 2 | 3 | 5..=8) {
+        if !matches!(kind, 2 | 3 | 5..=9) {
             return Err(error());
         }
-        let model = if (5..=7).contains(&kind) {
+        let model = if matches!(kind, 5..=7 | 9) {
             let len = read::<1>(&mut s)?[0] as usize;
             if !(1..=80).contains(&len) {
                 return Err(error());
@@ -490,7 +494,7 @@ impl Link {
         } else {
             None
         };
-        let version = if kind == 7 {
+        let version = if matches!(kind, 7 | 9) {
             let n = read::<1>(&mut s)?[0] as usize;
             if !(1..=32).contains(&n) {
                 return Err(error());
@@ -631,7 +635,7 @@ impl Link {
             s.write_all(&[name.len() as u8])?;
             s.write_all(name.as_bytes())?;
         }
-        if kind == 7 {
+        if matches!(kind, 7 | 9) {
             let version = env!("CARGO_PKG_VERSION").as_bytes();
             s.write_all(&[version.len() as u8])?;
             s.write_all(version)?;
@@ -639,6 +643,10 @@ impl Link {
             s.write_all(&[status])?;
         }
         let network = event()?;
+        // USB sessions report screen state immediately, including reconnects while asleep.
+        if kind == 9 {
+            p.signal();
+        }
         let mut interval = 30_000;
         s.sock.set_read_timeout(Some(Duration::from_secs(4)))?;
         loop {
@@ -662,7 +670,7 @@ impl Link {
                 }
                 signalled && st.pending.is_some()
             };
-            let command = if kind == 7 && !pull {
+            let command = if matches!(kind, 7 | 9) && !pull {
                 self.state.lock().unwrap().permission()
             } else {
                 pull as u8
@@ -671,18 +679,24 @@ impl Link {
             if !pull {
                 interval = match read::<1>(s)?[0] {
                     0 => 30_000,
+                    // FD_CLOSE, an authenticated wake or a manual probe still wakes the wait.
+                    9 if kind == 9 => u32::MAX,
                     9 if kind >= 6 => 60_000,
                     _ => return Err(error()),
                 };
                 let mut st = self.state.lock().unwrap();
-                if st.current(p) && st.checking {
+                let asleep = interval == u32::MAX;
+                if st.current(p) && (st.checking || st.usb_sleep != asleep) {
+                    st.usb_sleep = asleep;
                     st.checking = false;
                     drop(st);
                     (self.changed)();
                 }
                 continue;
             }
-            interval = 30_000;
+            if interval != u32::MAX {
+                interval = 30_000;
+            }
             let result = reply(s)?;
             let mut st = self.state.lock().unwrap();
             if !st.current(p) {

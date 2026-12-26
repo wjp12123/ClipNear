@@ -3,7 +3,7 @@
 101 DIALOGEX 0,0,388,281
 STYLE 0x80C800C8
 EXSTYLE 0x00040000
-CAPTION "ClipNear  ·  Rust 0.2.0-rc4"
+CAPTION "ClipNear  ·  Rust 0.3.0-test4"
 FONT 10,"Microsoft YaHei UI",400,0,134
 BEGIN
  LTEXT "ClipNear", 110, 16, 8, 140, 22
@@ -31,19 +31,19 @@ BEGIN
  PUSHBUTTON "本地诊断", 128, 16, 249, 87, 23
  PUSHBUTTON "检查更新", 129, 110, 249, 87, 23
  PUSHBUTTON "校验文件", 130, 204, 249, 87, 23
- RTEXT "0.2.0-rc4", 131, 296, 254, 76, 18
+ RTEXT "0.3.0-test4", 131, 296, 254, 76, 18
 END
 1 VERSIONINFO
-FILEVERSION 0,2,0,0
-PRODUCTVERSION 0,2,0,0
+FILEVERSION 0,3,0,0
+PRODUCTVERSION 0,3,0,0
 FILETYPE 1
 BEGIN
  BLOCK "StringFileInfo"
  BEGIN
   BLOCK "080404B0"
   BEGIN
-   VALUE "FileDescription","ClipNear Rust 0.2.0-rc4"
-   VALUE "FileVersion","0.2.0-rc4"
+   VALUE "FileDescription","ClipNear Rust 0.3.0-test4"
+   VALUE "FileVersion","0.3.0-test4"
    VALUE "ProductName","ClipNear Rust"
   END
  END

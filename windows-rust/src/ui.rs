@@ -37,7 +37,7 @@ const REPLY: u32 = WM_APP + 5;
 const RESTORE: u32 = WM_APP + 6;
 const TRAY_ACTION: u32 = WM_APP + 7;
 pub const OPEN: u32 = WM_APP + 8;
-pub const TITLE: *const u16 = w!("ClipNear  ·  Rust 0.2.0-rc4");
+pub const TITLE: *const u16 = w!("ClipNear  ·  Rust 0.3.0-test4");
 static TASKBAR: OnceLock<u32> = OnceLock::new();
 const RUN: *const u16 = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 fn wide(s: &str) -> Vec<u16> {
@@ -391,6 +391,8 @@ impl Panel {
             "快捷键不可用".into()
         } else if state.timed_out {
             "手机响应超时".into()
+        } else if state.usb_sleep && !state.checking {
+            "USB · 手机熄屏，等待唤醒".into()
         } else if let Some(name) = state.model.as_deref() {
             format!("{} · {name}", status.text())
         } else if state.online {
@@ -493,12 +495,20 @@ impl Panel {
                 if state.checking {
                     "正在验证连接"
                 } else {
-                    model.as_str()
+                    if state.usb_sleep {
+                        "USB · 手机熄屏"
+                    } else {
+                        model.as_str()
+                    }
                 },
                 if state.checking {
                     "正在等待手机回应。检测不会读取剪贴板。"
                 } else {
-                    "手机解锁后复制一行文字，选中电脑输入框，按下并松开下方快捷键。"
+                    if state.usb_sleep {
+                        "已暂停定时心跳。手机亮屏后将验证原连接。"
+                    } else {
+                        "手机解锁后复制一行文字，选中电脑输入框，按下并松开下方快捷键。"
+                    }
                 },
                 if self.hotkey.id == 0 {
                     "请在下方重新设置快捷键".into()
@@ -585,7 +595,9 @@ impl Panel {
             ShowWindow(self.h, SW_RESTORE);
             SetForegroundWindow(self.h);
         }
-        self.link.probe();
+        if !self.link.view().usb_sleep {
+            self.link.probe();
+        }
         self.refresh(false);
     }
     fn menu(&self) -> i32 {
@@ -745,7 +757,9 @@ pub fn run(
                     _ => {}
                 },
                 PROBE => {
-                    link.probe();
+                    if !link.view().usb_sleep {
+                        link.probe();
+                    }
                     panel.refresh(false);
                 }
                 CHANGE => {

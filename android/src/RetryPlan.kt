@@ -28,13 +28,28 @@ class SessionPlan {
     // Once this desktop has answered a v7 hello, tolerate two more transient closes.
     private val modes=intArrayOf(7,7,7,7,6,5,2)
     private var index=2
+    private var tryUsb=true
+    private var usbHello=false
     val kind get()=modes[index]
+    fun start(usb:Boolean):Int {
+        usbHello=usb && tryUsb
+        return if(usbHello) 9 else kind
+    }
     fun rejected():Boolean {
+        if(usbHello) {
+            usbHello=false
+            tryUsb=false
+            return true
+        }
         if(index==modes.lastIndex) return false
         index++
         return true
     }
-    fun connected() { index=if(kind==7) 0 else 2 }
+    fun connected() {
+        index=if(usbHello || kind==7) 0 else 2
+        tryUsb=true
+        usbHello=false
+    }
 }
 
 fun permissionLabel(code:Int) = when(code) {
@@ -43,10 +58,16 @@ fun permissionLabel(code:Int) = when(code) {
     12 -> "电脑已长期授权"
     else -> "旧版电脑未报告授权状态"
 }
-fun shouldProbe(modern:Boolean,elapsed:Long,force:Boolean)=modern && (force || elapsed>=10000)
+fun shouldProbe(modern:Boolean,elapsed:Long,force:Boolean,sleeping:Boolean=false)=modern && (sleeping || force || elapsed>=10000)
 
 fun heartbeat(kind:Int,interactive:Boolean) = if(kind>=6 && !interactive) 9 else 0
-fun idleLimit(response:Int) = if(response==9) 75000 else 45000
+// Socket timeout 0 waits for a command or disconnect until the phone wakes.
+fun idleLimit(response:Int,kind:Int=7) = when {
+    response!=9 -> 45000
+    kind==9 -> 0
+    else -> 75000
+}
+fun expired(elapsed:Long,limit:Int)=limit!=0 && elapsed>limit
 
 fun linkIssue(error:Exception) = when(error) {
     is java.net.SocketTimeoutException -> "电脑响应超时"

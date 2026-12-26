@@ -1,6 +1,6 @@
 [package]
 name = "clipnear-rust"
-version = "0.2.0-rc4"
+version = "0.3.0-test4"
 edition = "2021"
 
 [dependencies]

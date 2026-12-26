@@ -54,6 +54,7 @@ fn main() -> io::Result<()> {
                         println!("ok")
                     }
                     "model" => println!("{}", link.view().model.as_deref() == Some("测试手机")),
+                    "sleep" => println!("{}", if link.view().usb_sleep { "yes" } else { "no" }),
                     "health" => {
                         let v = link.view();
                         println!(

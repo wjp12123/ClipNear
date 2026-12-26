@@ -133,7 +133,7 @@ class Compare {
             var s=Open();
             var model=Encoding.UTF8.GetBytes("测试手机");
             var msg=new byte[]{kind}.Concat(token).Concat(new[]{(byte)model.Length}).Concat(model).ToArray();
-            if(kind==7) msg=msg.Concat(new byte[]{5}).Concat(Encoding.ASCII.GetBytes("0.2.0")).ToArray();
+            if(kind==7 || kind==9) msg=msg.Concat(new byte[]{5}).Concat(Encoding.ASCII.GetBytes("0.2.0")).ToArray();
             s.Write(msg,0,msg.Length);
             Check(s.ReadByte()==5,"named hello");
             var n=s.ReadByte();
@@ -141,12 +141,40 @@ class Compare {
             Check(Ask("model")=="true","phone label");
             return s;
     }
-    static SslStream Modern(int expected){
-        var s=NamedConnect(7);
+    static SslStream Modern(int expected,byte kind=7){
+        var s=NamedConnect(kind);
         int n=s.ReadByte();
-        Check(n>0 && n<=32 && Encoding.ASCII.GetString(new BinaryReader(s).ReadBytes(n))=="0.2.0-rc4","desktop version");
+        Check(n>0 && n<=32 && Encoding.ASCII.GetString(new BinaryReader(s).ReadBytes(n))=="0.3.0-test4","desktop version");
         Check(s.ReadByte()==expected,"initial grant");
         return s;
+    }
+    static void UsbSleep(){
+        using(var s=Modern(10,9)){
+            Check(s.ReadByte()==10,"USB initial status");
+            s.WriteByte(9);
+            for(int i=0;i<50 && Ask("sleep")!="yes";i++)Thread.Sleep(20);
+            Check(Ask("sleep")=="yes","USB sleep entered");
+            Check(Ask("allow")=="ok","grant while sleeping");
+            Thread.Sleep(66000);
+            Check(Ask("sleep")=="yes" && Ask("health")=="online","survived former idle timeout");
+            using(var wake=Open()){
+                wake.Write(new byte[]{8}.Concat(token).ToArray(),0,33);
+                Check(wake.ReadByte()==5 && s.ReadByte()==11,"wake same connection and sync grant");
+                s.WriteByte(0);
+            }
+            Pull(s);
+            Check(Ask("sleep")=="no","USB awake");
+            Check(Ask("deny")=="ok" && s.ReadByte()==10,"revoke after wake");
+            s.WriteByte(9);
+        }
+        WaitState("paired");
+        using(var s=Modern(10,9)){
+            Check(s.ReadByte()==10,"USB reconnect");
+            s.WriteByte(0);
+            Pull(s);
+        }
+        WaitState("paired");
+        Console.WriteLine("PASS USB sleep, wake, disconnect and first pull");
     }
     static void ModernSession(string exe){
         using(var s=Modern(10)){
@@ -438,7 +466,7 @@ class Compare {
             Start(args[reverse?0:1]);Benchmark();
             Check(Ask("forget")=="ok"&&Rejected(2,token),"revoke");
             Cleanup();id=Guid.NewGuid().ToString("N");
-            Start(args[1]);Pair(true);NamedSession();ModernSession(args[1]);
+            Start(args[1]);Pair(true);NamedSession();ModernSession(args[1]);UsbSleep();
             Start(args[reverse?1:0]);Benchmark();
             if(reverse){Start(args[0]);using(var s=Connect())Pull(s);}
             Start(args[1]);using(var s=Connect())Pull(s);

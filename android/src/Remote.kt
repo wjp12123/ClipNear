@@ -40,7 +40,8 @@ class Remote : Service() {
             val uptime=if(online) (now-r.since)/1000 else 0
             val transfer=if(r.transfer==0L) "暂无" else "${r.direction} · ${(now-r.transfer)/1000} 秒前"
             val link=r.currentNet?.label ?: if(r.usbDetected) "已检测到 USB 网卡" else "未检测到 USB 网卡"
-            return "$status\n$link\nWindows ${version.ifEmpty { "未知" }}\n在线 ${uptime/60} 分 ${uptime%60} 秒 · 已重连 ${r.reconnects} 次\n最近传输  $transfer\n最近断线  ${r.lastIssue}\n\n仅统计本次服务运行，不保存文字。"
+            val standby=if(r.usbSession) " · 支持熄屏待机" else ""
+            return "$status\n$link$standby\nWindows ${version.ifEmpty { "未知" }}\n在线 ${uptime/60} 分 ${uptime%60} 秒 · 已重连 ${r.reconnects} 次\n最近传输  $transfer\n最近断线  ${r.lastIssue}\n\n仅统计本次服务运行，不保存文字。"
         }
         private const val RETRY = "app.clipnear.RETRY"
         private const val STOP = "app.clipnear.STOP"
@@ -134,6 +135,7 @@ class Remote : Service() {
     private var stopWatching:(()->Unit)?=null
     private fun available(path:Route)=path.network==null || cm.activeNetwork==path.network
     private val power by lazy { getSystemService(PowerManager::class.java)!! }
+    @Volatile private var usbSession=false
     @Volatile private var idleTimeout = idleLimit(0)
     @Volatile private var lastReceived = 0L
     private var worker: Thread? = null
@@ -163,6 +165,12 @@ class Remote : Service() {
         override fun onReceive(context: Context, intent: Intent) {
             if (intent.action==Intent.ACTION_SCREEN_OFF) {
                 fetches.cancel()
+                if(live && enabled && usbSession) {
+                    val socket=current ?: return
+                    val path=currentNet ?: return
+                    probing=null
+                    requestHeartbeat(socket,path)
+                }
                 return
             }
             if (!live || !enabled) return
@@ -179,13 +187,12 @@ class Remote : Service() {
         if(last==0L) return
         val elapsed=SystemClock.elapsedRealtime()-last
         val net=currentNet ?: return
-        if(primary.isClosed || elapsed>idleTimeout ||
+        if(primary.isClosed || expired(elapsed,idleTimeout) ||
             (net.usb!=null && version.isEmpty() && (force || elapsed>=10000))) {
             update("正在恢复连接",Phase.CONNECTING)
             return reconnect()
         }
-        if(!shouldProbe(version.isNotEmpty(),elapsed,force) || probing!=null) return
-        val ip=primary.inetAddress?.hostAddress ?: return
+        if(!shouldProbe(version.isNotEmpty(),elapsed,force,idleTimeout==0) || probing!=null) return
         probing=primary
         if(net.network==null) sendBroadcast(Intent(STATE).setPackage(packageName))
         // An acknowledgement on a new socket alone cannot prove the old one still works.
@@ -197,6 +204,10 @@ class Remote : Service() {
                 reconnect()
             }
         },if(net.usb!=null) 3000 else 5000)
+        requestHeartbeat(primary,net)
+    }
+    private fun requestHeartbeat(primary:Socket,net:Route) {
+        val ip=primary.inetAddress?.hostAddress ?: return
         Thread({
             runCatching {
                 val creds=credentials()
@@ -370,7 +381,8 @@ class Remote : Service() {
                         val input=socket.inputStream
                         val out=socket.outputStream
                         // Older desktops close unknown sessions. Retry their original handshake.
-                        val kind=sessions.kind
+                        val kind=sessions.start(net.usb!=null)
+                        val modern=kind==7 || kind==9
                         val useName=kind>=5
                         awaitingHello=true
                         out.write(kind)
@@ -380,7 +392,7 @@ class Remote : Service() {
                             out.write(model.size)
                             out.write(model)
                         }
-                        if(kind==7){
+                        if(modern){
                             val appVersion=packageManager.getPackageInfo(packageName,0).versionName!!.encodeToByteArray()
                             out.write(appVersion.size)
                             out.write(appVersion)
@@ -394,17 +406,18 @@ class Remote : Service() {
                             DataInputStream(input).readFully(bytes)
                             deviceLabel(bytes.decodeToString(),"Windows")
                         }else "Windows"
-                        val pcVersion=if(kind==7) {
+                        val pcVersion=if(modern) {
                             val size=input.read()
                             if(size !in 1..32) throw IOException()
                             val bytes=ByteArray(size)
                             DataInputStream(input).readFully(bytes)
                             bytes.decodeToString().also { if(!it.matches(Regex("[A-Za-z0-9.-]+"))) throw IOException() }
                         }else ""
-                        var grant=if(kind==7) input.read().also { if(it !in 10..12) throw IOException() } else 0
+                        var grant=if(modern) input.read().also { if(it !in 10..12) throw IOException() } else 0
                         sessions.connected()
                         established=true
                         if (live && enabled && prefs.getString(net.key,null)!=ip) prefs.edit().putString(net.key,ip).apply()
+                        usbSession=kind==9
                         idleTimeout=idleLimit(0)
                         socket.soTimeout=idleTimeout
                         lastReceived=SystemClock.elapsedRealtime()
@@ -413,10 +426,11 @@ class Remote : Service() {
                         while (live && enabled) {
                             val command=input.read()
                             if(command<0) throw EOFException()
-                            val statusFrame=kind==7 && command in 10..12
+                            val statusFrame=modern && command in 10..12
                             val response=if(command==0 || statusFrame) heartbeat(kind,power.isInteractive) else 0
-                            if (idleTimeout!=idleLimit(response)) {
-                                idleTimeout=idleLimit(response)
+                            val timeout=if(kind==9 && command==1) idleTimeout else idleLimit(response,kind)
+                            if (idleTimeout!=timeout) {
+                                idleTimeout=timeout
                                 socket.soTimeout=idleTimeout
                             }
                             lastReceived=SystemClock.elapsedRealtime()
@@ -439,6 +453,14 @@ class Remote : Service() {
                                     try {
                                         if (!live || !enabled) return
                                         out.write(reply)
+                                        // A hotkey and a wake can share one desktop event. Confirm
+                                        // the screen state again if the read arrived before the heartbeat.
+                                        if(idleTimeout==0 && power.isInteractive) {
+                                            val peer=current
+                                            Handler(mainLooper).post {
+                                                if(live && enabled && current===peer && idleTimeout==0) checkConnection(true)
+                                            }
+                                        }
                                         if(reply[0].toInt()==1) Handler(mainLooper).post { if(live) transferred("手机 → 电脑") }
                                     } finally { reply.fill(0) }
                                 }
@@ -456,6 +478,7 @@ class Remote : Service() {
                     issue=linkIssue(e)
                 } finally {
                     lastReceived=0L
+                    usbSession=false
                     probing=null
                     current=null
                     currentNet=null

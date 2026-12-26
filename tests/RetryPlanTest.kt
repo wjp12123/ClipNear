@@ -1,6 +1,18 @@
 package app.clipnear
 
 fun main() {
+    val usbSession=SessionPlan()
+    check(usbSession.start(false)==7)
+    check(usbSession.start(true)==9)
+    check(usbSession.rejected() && usbSession.start(true)==7)
+    usbSession.connected()
+    check(usbSession.start(true)==9)
+    check(idleLimit(9,9)==0 && idleLimit(0,9)==45000)
+    check(idleLimit(9,7)==75000)
+    check(heartbeat(9,false)==9 && heartbeat(9,true)==0)
+    check(!expired(900000L,0) && expired(46000L,45000))
+    check(shouldProbe(true,100,false,true))
+    check(!shouldProbe(false,100,false,true))
     val session=SessionPlan()
     for (expected in listOf(7,7,6,5,2,2)) {
         check(session.kind==expected)
