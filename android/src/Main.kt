@@ -48,6 +48,8 @@ class Main : Activity() {
     @Volatile private var cancelled=false
     private lateinit var address:EditText
     private lateinit var primary:Button
+    private lateinit var choose:Button
+    private lateinit var save:Button
     private lateinit var retry:Button
     private lateinit var usb:Button
     private lateinit var fetch:Button
@@ -78,7 +80,7 @@ class Main : Activity() {
             }
         }
         body.place(label("ClipNear",29,ink,true))
-        body.place(label("双向取文   ·   局域网   /   ${packageManager.getPackageInfo(packageName,0).versionName}",14,subtle),2)
+        body.place(label("文字和图片   ·   局域网   /   ${packageManager.getPackageInfo(packageName,0).versionName}",14,subtle),2)
         fun section()=LinearLayout(this).apply {
             orientation=LinearLayout.VERTICAL; background=shape(Color.WHITE,21)
             setPadding(dp(19),dp(18),dp(19),dp(19))
@@ -133,6 +135,19 @@ class Main : Activity() {
         card.place(usb,10,48)
         fetch=button("复制电脑文字到手机",true) { Remote.fetch(this) }
         card.place(fetch,12,51)
+        choose=button("选图给电脑") {
+            if(Remote.pendingImage) Remote.cancelImage()
+            else try {
+                startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).setType("image/*")
+                    .addCategory(Intent.CATEGORY_OPENABLE)
+                    .putExtra(Intent.EXTRA_MIME_TYPES,arrayOf("image/png","image/jpeg")),5)
+            } catch(_:ActivityNotFoundException){ feedback("请从相册分享图片到 ClipNear") }
+        }
+        card.place(choose,10,48)
+        save=button("保存收到的图片到相册") {
+            ImageProvider.recent()?.takeIf { unlocked() }?.let { savePhoto(it) } ?: feedback("图片已过期或手机未解锁")
+        }
+        card.place(save,10,48)
         primary=button("") {
             when {
                 busy -> {
@@ -180,9 +195,9 @@ class Main : Activity() {
         body.place(tools,12)
         val guide=section()
         guide.place(label("手机 → 电脑",17,ink,true))
-        guide.place(label("手机解锁后，在电脑按取文快捷键。默认 Ctrl + Alt + V，可在电脑面板修改。",14,subtle),6)
+        guide.place(label("手机复制文字或图片，也可选图或从相册分享。电脑按快捷键取用。默认 Ctrl + Alt + V，可在电脑面板修改。",14,subtle),6)
         guide.place(label("电脑 → 手机",17,ink,true),16)
-        guide.place(label("在电脑允许取文后，点上方复制按钮或控制中心的「取电脑文字」。仅对自己的设备开启长期授权。",14,subtle),6)
+        guide.place(label("在电脑授权后，点上方复制按钮或控制中心的「取电脑内容」。仅对自己的设备开启长期授权。",14,subtle),6)
         if(Build.VERSION.SDK_INT>=33) guide.place(button("添加到控制中心") { addTile() },12,48)
         body.place(guide,16)
         body.place(label("隐私与后台运行",17,ink,true),20)
@@ -283,10 +298,10 @@ class Main : Activity() {
     }
     private fun addTile() {
         if(Build.VERSION.SDK_INT<33) return
-        val manual="请在控制中心编辑开关，添加「取电脑文字」"
+        val manual="请在控制中心编辑开关，添加「取电脑内容」"
         try {
             getSystemService(StatusBarManager::class.java)!!.requestAddTileService(
-                ComponentName(this,FetchTile::class.java),"取电脑文字",
+                ComponentName(this,FetchTile::class.java),"取电脑内容",
                 android.graphics.drawable.Icon.createWithResource(this,R.drawable.notice),mainExecutor
             ) { result ->
                 feedback(when(result){
@@ -340,13 +355,17 @@ class Main : Activity() {
             Remote.needsNetwork->"可用数据线连接电脑并开启 USB 网络共享，或连接电脑所在的局域网。若未识别共享网卡，可手动输入电脑地址。"
             !online->"确认电脑已运行 ClipNear。使用 USB 共享时若自动查找失败，可手动输入电脑的 USB 网卡地址。"
             Remote.checking->"等待配对电脑通过原连接回应，超时后会自动重连。"
-            Remote.permission==10->"电脑尚未授权。请在电脑选择「仅本次允许取文」或「始终允许此手机」。手机文字仍可粘贴到电脑。"
+            Remote.permission==10->"请在电脑端选择授权期限。未授权时仍可在电脑上取手机内容。"
             else->permissionLabel(Remote.permission)+"。复制成功会替换手机剪贴板。"
         }
         // Discovery can update the saved IP while the address field is hidden.
         if (paired && !enabled && address.visibility==View.GONE) address.setText(prefs.getString("ip",""))
         scan.visibility=if(!paired && allowed && !busy) View.VISIBLE else View.GONE
         address.visibility=if(enabled || busy) View.GONE else View.VISIBLE
+        choose.visibility=if(connected && Remote.imagePeer()!=null) View.VISIBLE else View.GONE
+        choose.text=if(Remote.pendingImage) "待电脑取图 · 点击取消" else "选图给电脑"
+        save.visibility=if(ImageProvider.recent()!=null) View.VISIBLE else View.GONE
+        fetch.text=if(Remote.imagePeer()!=null) "复制电脑文字或图片" else "复制电脑文字到手机"
         fetch.visibility=if(connected && Remote.permission!=10) View.VISIBLE else View.GONE
         retry.visibility=if(enabled && allowed && !Remote.invalid && !Remote.checking) View.VISIBLE else View.GONE
         retry.text=if(online) "检测连接" else "立即重试"
@@ -374,6 +393,7 @@ class Main : Activity() {
     @Deprecated("Activity result callback")
     override fun onActivityResult(request:Int,result:Int,data:Intent?) {
         super.onActivityResult(request,result,data)
+        if(request==5 && result==RESULT_OK){data?.data?.let { choosePhoto(it) };return}
         if(request==4 && result==RESULT_OK) { data?.data?.let { verifyDownload(it) }; return }
         if(request!=3 || result!=RESULT_OK || busy || paired) return
         val invite=parseInvite(data?.getStringExtra("invite") ?: return) ?: return

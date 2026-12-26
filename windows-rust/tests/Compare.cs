@@ -144,7 +144,7 @@ class Compare {
     static SslStream Modern(int expected,byte kind=7){
         var s=NamedConnect(kind);
         int n=s.ReadByte();
-        Check(n>0 && n<=32 && Encoding.ASCII.GetString(new BinaryReader(s).ReadBytes(n))=="0.3.0-test6","desktop version");
+        Check(n>0 && n<=32 && Encoding.ASCII.GetString(new BinaryReader(s).ReadBytes(n))=="0.4.0-test1","desktop version");
         Check(s.ReadByte()==expected,"initial grant");
         return s;
     }
@@ -156,8 +156,8 @@ class Compare {
                 s.Write(new byte[]{kind}.Concat(token).ToArray(),0,33);
                 if(String.IsNullOrEmpty(file)){Check(s.ReadByte()==8,"no bundled APK");continue;}
                 var reader=new BinaryReader(s);
-                Check(reader.ReadByte()==5 && IPAddress.NetworkToHostOrder(reader.ReadInt32())==15,"update code");
-                Check(Encoding.ASCII.GetString(reader.ReadBytes(reader.ReadByte()))=="0.3.0-test6","update name");
+                Check(reader.ReadByte()==5 && IPAddress.NetworkToHostOrder(reader.ReadInt32())==16,"update code");
+                Check(Encoding.ASCII.GetString(reader.ReadBytes(reader.ReadByte()))=="0.4.0-test1","update name");
                 int size=IPAddress.NetworkToHostOrder(reader.ReadInt32());
                 var apk=File.ReadAllBytes(file);
                 Check(size==apk.Length && size<=16*1024*1024,"update size");
@@ -172,6 +172,39 @@ class Compare {
             s.Write(new byte[]{12}.Concat(token).ToArray(),0,33);
             Check(s.ReadByte()==(ready?5:8),"route preflight requires idle primary");
         }
+    }
+    static void Pictures(){
+        using(var primary=Modern(10)){
+            var original=Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGMQUDBoAAABhQDh4sQjNgAAAABJRU5ErkJggg==");
+            Send("read");Check(primary.ReadByte()==1,"phone image requested");
+            var reply=new byte[]{11,0,0,0,(byte)original.Length}.Concat(original).ToArray();
+            primary.Write(reply,0,5);primary.Write(reply,5,original.Length);
+            Check(Receive()=="image","decoded transparent phone PNG");
+            Pull(primary);
+            Check(Ask("once")=="ok" && primary.ReadByte()==11,"grant one request");primary.WriteByte(0);
+            Check(Ask("image")=="ok","test image ready");
+            using(var remote=Open()){
+                remote.Write(new byte[]{13}.Concat(token).ToArray(),0,33);
+                var r=new BinaryReader(remote);
+                Check(r.ReadByte()==11,"desktop image");
+                var size=IPAddress.NetworkToHostOrder(r.ReadInt32());
+                Check(size>32 && size<2048,"small PNG");
+                var png=r.ReadBytes(size);
+                Check(png.Length==size && png[0]==137 && png[1]==80,"PNG bytes");
+                Send("read");Check(primary.ReadByte()==10,"single grant consumed");primary.WriteByte(0);
+                Check(primary.ReadByte()==1,"echo image");primary.WriteByte(11);
+                var n=BitConverter.GetBytes(IPAddress.HostToNetworkOrder(size));
+                primary.Write(n,0,4);primary.Write(png,0,size);
+                Check(Receive()=="image","desktop image roundtrip alpha");
+            }
+            PhonePull(false);
+            using(var denied=Open()){
+                denied.Write(new byte[]{13}.Concat(token).ToArray(),0,33);
+                Check(denied.ReadByte()==8,"second image denied");
+            }
+        }
+        WaitState("paired");
+        Console.WriteLine("PASS bidirectional PNG, alpha, text fallback and single-use grant");
     }
     static void UsbSleep(){
         RouteCheck(false);
@@ -523,7 +556,7 @@ class Compare {
             Start(args[reverse?0:1]);Benchmark();
             Check(Ask("forget")=="ok"&&Rejected(2,token),"revoke");
             Cleanup();id=Guid.NewGuid().ToString("N");
-            Start(args[1]);Pair(true);NamedSession();ModernSession(args[1]);UsbSleep();
+            Start(args[1]);Pair(true);NamedSession();ModernSession(args[1]);Pictures();UsbSleep();
             Start(args[reverse?1:0]);Benchmark();
             if(reverse){Start(args[0]);using(var s=Connect())Pull(s);}
             Start(args[1]);using(var s=Connect())Pull(s);

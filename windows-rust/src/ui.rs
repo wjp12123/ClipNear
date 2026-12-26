@@ -37,7 +37,7 @@ const REPLY: u32 = WM_APP + 5;
 const RESTORE: u32 = WM_APP + 6;
 const TRAY_ACTION: u32 = WM_APP + 7;
 pub const OPEN: u32 = WM_APP + 8;
-pub const TITLE: *const u16 = w!("ClipNear  ·  Rust 0.3.0-test6");
+pub const TITLE: *const u16 = w!("ClipNear  ·  Rust 0.4.0-test1");
 static TASKBAR: OnceLock<u32> = OnceLock::new();
 const RUN: *const u16 = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 fn wide(s: &str) -> Vec<u16> {
@@ -216,6 +216,62 @@ impl Target {
             && focus() == Some(self.windows)
             && !keys_up(self.key)
     }
+    unsafe fn paste_image(&self, h: HWND, link: &Link, image: &crate::picture::Picture) -> bool {
+        let ready = || {
+            self.when.elapsed() < Duration::from_secs(35)
+                && link.is_current(&self.peer)
+                && crate::desktop::unlocked()
+                && keys_up(self.key)
+                && focus() == Some(self.windows)
+        };
+        if !ready() {
+            return false;
+        }
+        let Some(previous) = crate::picture::backup() else {
+            return false;
+        };
+        if !previous.restorable() {
+            let msg = format!(
+                "收到 {} × {} 图片。粘贴会替换电脑剪贴板，原内容无法自动恢复。继续吗？",
+                image.size.0, image.size.1
+            );
+            if MessageBoxW(
+                self.windows.0,
+                wide(&msg).as_ptr(),
+                w!("ClipNear · 粘贴图片"),
+                MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
+            ) != IDYES
+            {
+                return false;
+            }
+        }
+        if !ready() {
+            return false;
+        }
+        let Some(seq) = previous.write(h, image) else {
+            return false;
+        };
+        let events = [
+            (17, 0),
+            (86, 0),
+            (86, KEYEVENTF_KEYUP),
+            (17, KEYEVENTF_KEYUP),
+        ]
+        .map(|(key, flags)| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: key,
+                    dwFlags: flags,
+                    ..Default::default()
+                },
+            },
+        });
+        ready()
+            && seq != 0
+            && windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber() == seq
+            && SendInput(4, events.as_ptr(), size_of::<INPUT>() as i32) == 4
+    }
     fn send(&self, value: &str) -> bool {
         if !link::valid(value) || focus() != Some(self.windows) || !keys_up(self.key) {
             return false;
@@ -300,10 +356,12 @@ enum Status {
     Checking,
     Online,
     Error,
+    Standby,
 }
 impl Status {
     fn text(self) -> &'static str {
         match self {
+            Self::Standby => "手机待机",
             Self::Waiting => "等待设备",
             Self::Checking => "正在检测",
             Self::Online => "已连接",
@@ -311,7 +369,7 @@ impl Status {
         }
     }
     unsafe fn icon(self) -> HICON {
-        // Distinct symbols keep the four states legible without relying on colour.
+        // Distinct symbols keep the states legible without relying on colour.
         let mut pixels = [0u32; 32 * 32];
         let mut mask = [0xffu8; 128];
         for (i, pixel) in pixels.iter_mut().enumerate() {
@@ -322,6 +380,10 @@ impl Status {
                 continue;
             }
             let (rgb, mark) = match self {
+                Self::Standby => (
+                    0x3768af,
+                    r < 95 && (x - 5) * (x - 5) + (y + 5) * (y + 5) > 70,
+                ),
                 Self::Waiting => (0x566879, x.abs() <= 8 && y.abs() <= 2),
                 Self::Checking => (0xbf6500, (32..=90).contains(&r) && !(x > 0 && y < 0)),
                 Self::Online => (
@@ -369,7 +431,7 @@ unsafe fn title_font(h: HWND) -> windows_sys::Win32::Graphics::Gdi::HFONT {
 struct Panel {
     h: HWND,
     link: Arc<Link>,
-    icons: [HICON; 4],
+    icons: [HICON; 5],
     hotkey: hotkey::Hotkey,
 }
 impl Panel {
@@ -382,6 +444,8 @@ impl Panel {
             Status::Error
         } else if state.checking {
             Status::Checking
+        } else if state.usb_sleep {
+            Status::Standby
         } else if state.online {
             Status::Online
         } else {
@@ -434,19 +498,27 @@ impl Panel {
             ("等待手机确认", "请在手机上完成确认。\n取消后可以重新扫码。")
         } else if state.paired {
             (
-                if state.persistent {
+                if state.once {
+                    "仅一次授权"
+                } else if state.persistent {
                     "已长期授权"
                 } else if sharing {
                     "已临时授权"
                 } else {
-                    "手机取文已关闭"
+                    "手机读取已关闭"
                 },
-                if state.persistent {
-                    "重启后仍允许这台手机取文。\n电脑锁屏时拒绝。"
+                if state.once {
+                    "下一次请求即失效，含失败。"
+                } else if state.persistent {
+                    if state.images {
+                        "文字和图片，重启仍有效。"
+                    } else {
+                        "旧授权仅限文字，重开可含图片。"
+                    }
                 } else if sharing {
-                    "退出电脑端后自动关闭。\n电脑锁屏时拒绝。"
+                    "文字和图片，退出程序即关闭。"
                 } else {
-                    "允许手机按需取电脑文字。\n请选择授权期限。"
+                    "允许手机按需取文字或图片。"
                 },
             )
         } else {
@@ -465,6 +537,14 @@ impl Panel {
                     if has_qr { SW_HIDE } else { SW_SHOW },
                 );
             }
+            ShowWindow(
+                GetDlgItem(self.h, 132),
+                if state.paired && !sharing {
+                    SW_SHOW
+                } else {
+                    SW_HIDE
+                },
+            );
             ShowWindow(
                 GetDlgItem(self.h, 127),
                 if state.paired && !sharing {
@@ -507,7 +587,7 @@ impl Panel {
                     if state.usb_sleep {
                         "已暂停定时心跳。手机亮屏后将验证原连接。"
                     } else {
-                        "手机解锁后复制一行文字，选中电脑输入框，按下并松开下方快捷键。"
+                        "手机复制单行文字或图片，或在手机端选图。选中电脑输入框，按下并松开快捷键。"
                     }
                 },
                 if self.hotkey.id == 0 {
@@ -568,7 +648,7 @@ impl Panel {
                 if sharing {
                     "关闭授权"
                 } else {
-                    "仅本次允许取文"
+                    "允许到程序退出"
                 },
             ),
             (111, title),
@@ -616,9 +696,9 @@ impl Panel {
                     if self.link.sharing() { MF_CHECKED } else { 0 },
                     4,
                     if self.link.sharing() {
-                        w!("关闭手机取文授权")
+                        w!("关闭手机读取授权")
                     } else {
-                        w!("仅本次允许手机取文")
+                        w!("允许到程序退出")
                     },
                 );
             }
@@ -668,6 +748,7 @@ pub fn run(
             Status::Checking,
             Status::Online,
             Status::Error,
+            Status::Standby,
         ]
         .map(|s| {
             let icon = s.icon();
@@ -776,7 +857,11 @@ pub fn run(
                         }
                     } else if diagnosis {
                         diagnosis = false;
-                        SetDlgItemTextW(h, 116, w!("仅在主动取文时读取。关闭窗口可收起到托盘。"));
+                        SetDlgItemTextW(
+                            h,
+                            116,
+                            w!("只在主动请求时读取文字或图片。关闭窗口可收起到托盘。"),
+                        );
                     }
                     panel.refresh(false);
                 }
@@ -797,7 +882,7 @@ pub fn run(
                         125 => {
                             diagnosis = true;
                             let msg = if target.is_some() {
-                                "正在取文，请稍后再检测。"
+                                "正在传输，请稍后再检测。"
                             } else if st.online {
                                 manual_check = true;
                                 link.probe();
@@ -849,25 +934,27 @@ pub fn run(
                                 MB_OK,
                             );
                         }
-                        120 | 127 if st.paired => {
+                        120 | 127 | 132 if st.paired => {
                             let allow = !link.sharing();
                             let always = m.wParam == 127;
-                            if always && !allow {
+                            if m.wParam != 120 && !allow {
                                 continue;
                             }
-                            let prompt = if always {
-                                w!("始终允许这台配对手机在电脑解锁时取文？重启后仍有效，可能包含密码等隐私内容。可在面板随时关闭。")
+                            let prompt = if m.wParam == 132 {
+                                w!("仅允许下一次请求读取电脑文字或图片？请求失败也会消耗授权。")
+                            } else if always {
+                                w!("始终允许这台配对手机在电脑解锁时读取文字或图片？重启后仍有效，可能包含密码等隐私内容。可在面板随时关闭。")
                             } else {
-                                w!("仅本次运行允许配对手机在电脑解锁时取文？可能包含密码等隐私内容。")
+                                w!("直到程序退出，允许配对手机在电脑解锁时读取文字或图片？可能包含密码等隐私内容。")
                             };
                             if (!allow
                                 || MessageBoxW(
                                     h,
                                     prompt,
-                                    w!("ClipNear · 允许手机取文"),
+                                    w!("ClipNear · 允许手机读取"),
                                     MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
                                 ) == IDYES)
-                                && link.set_sharing(allow, always).is_err()
+                                && link.authorize(allow, always, m.wParam == 132).is_err()
                             {
                                 MessageBoxW(
                                     h,
@@ -962,7 +1049,11 @@ pub fn run(
                     }
                     KillTimer(h, 3);
                     if let Some(value) = pending_text.take() {
-                        if !link.is_current(&t.peer) || !t.send(&value) {
+                        let ok = match value {
+                            link::Received::Text(text) => link.is_current(&t.peer) && t.send(&text),
+                            link::Received::Image(image) => t.paste_image(h, &link, &image),
+                        };
+                        if !ok {
                             notice(h, "已取消输入，请保持连接和输入焦点不变并松开快捷键");
                         } else {
                             link.pasted(&t.peer);

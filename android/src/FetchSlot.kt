@@ -10,12 +10,12 @@ class FetchSlot {
     private var socket:Socket?=null
     val busy get()=active!=null
 
-    @Synchronized fun begin(now:Long):Request? {
+    @Synchronized fun begin(now:Long,timeout:Long=TIMEOUT):Request? {
         active?.let {
             if (now<it.deadline) return null
             cancel(it)
         }
-        return Request(now+TIMEOUT).also { active=it }
+        return Request(now+timeout).also { active=it }
     }
     fun current(request:Request,now:Long)=active===request && now<request.deadline
 

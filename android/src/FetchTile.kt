@@ -10,7 +10,7 @@ import android.widget.Toast
 class FetchTile : TileService() {
     override fun onClick() {
         super.onClick()
-        if (isLocked) return feedback("请解锁后再取电脑文字")
+        if (isLocked) return feedback("请解锁后再取电脑内容")
         Remote.fetch(this)
     }
 }

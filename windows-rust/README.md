@@ -1,6 +1,6 @@
-# ClipNear Windows 0.3.0-test6
+# ClipNear Windows 0.4.0-test1
 
-Windows 10/11 x64，原生 Win32 窗口和托盘。对接 Android 0.3.0-test6，兼容 Android 0.1.2，协议和本地配对格式与旧 Windows 版兼容。首次启动请直接运行 ClipNear.exe。单击托盘图标打开面板，右键管理自启动或退出。
+Windows 10/11 x64，原生 Win32 窗口和托盘。对接 Android 0.4.0-test1，兼容 Android 0.1.2，协议和本地配对格式与旧 Windows 版兼容。首次启动请直接运行 ClipNear.exe。单击托盘图标打开面板，右键管理自启动或退出。
 
 ## 构建
 
@@ -13,6 +13,8 @@ $env:CARGO_ENCODED_RUSTFLAGS = @('-C','target-feature=+crt-static','--remap-path
 cargo build --locked --release
 cargo test --locked
 ```
+
+可选测试 `cargo run --release --locked --example clipboard_lab` 使用独立的非交互窗口站检查系统剪贴板格式、敏感标记和文本恢复。系统不允许创建窗口站时打印 SKIP，不得改为在日常剪贴板上运行，跳过不计为通过。
 
 将 target/release/clipnear-rust.exe 复制为 ClipNear.exe。测试时在本目录运行以下命令。对照测试需要 Roslyn csc.exe，可通过 CSC_PATH 指定。TCP 和 UDP 端口 45673 仅绑定本机回环，临时配对与正式版隔离。报告仅包含状态、耗时和内存数值。
 

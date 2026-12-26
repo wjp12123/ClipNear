@@ -20,10 +20,18 @@ use windows_sys::Win32::{
     System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects},
 };
 use zeroize::Zeroizing;
-pub const BUILD: u32 = 15;
+pub const BUILD: u32 = 16;
 const APK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ClipNear.apk"));
 type Tls = StreamOwned<ServerConnection, TcpStream>;
-pub type Reply = Result<String, &'static str>;
+pub enum Content {
+    Text(String),
+    Image(Vec<u8>),
+}
+pub enum Received {
+    Text(String),
+    Image(crate::picture::Picture),
+}
+pub type Reply = Result<Received, &'static str>;
 type Callback = Box<dyn FnOnce(Reply) + Send>;
 const IO_TIMEOUT: Duration = Duration::from_secs(8);
 pub fn local(ip: IpAddr) -> bool {
@@ -62,13 +70,34 @@ fn reply(s: &mut impl Read) -> io::Result<Reply> {
             s.read_exact(&mut data)?;
             let value = String::from_utf8(data).map_err(|_| error())?;
             if valid(&value) {
-                Ok(value)
+                Ok(Received::Text(value))
             } else {
                 Err("仅支持单行文字")
             }
         }
+        11 => {
+            let size = u32::from_be_bytes(read(s)?) as usize;
+            if !(1..=crate::picture::MAX).contains(&size) {
+                return Err(error());
+            }
+            let mut data = vec![0; size];
+            let started = Instant::now();
+            let mut received = 0;
+            while received < size {
+                let n = s.read(&mut data[received..])?;
+                if n == 0 || started.elapsed() > Duration::from_secs(30) {
+                    return Err(error());
+                }
+                received += n;
+            }
+            crate::picture::decode(data)
+                .map(Received::Image)
+                .map_err(|_| "图片损坏或分辨率过大")
+        }
+        9 => Err("仅支持可读取的 PNG 或 JPEG 单图"),
+        10 => Err("图片超过 20 MiB 或 2400 万像素"),
         2 => Err("请先解锁手机"),
-        3 => Err("剪贴板为空、无权读取或不是文字"),
+        3 => Err("剪贴板为空、无权读取或格式不支持"),
         4 => Err("请检查悬浮窗权限"),
         5 => Err("已阻止传输敏感内容"),
         6 => Err("文本超过 16 KiB"),
@@ -121,6 +150,9 @@ impl Peer {
 struct State {
     phone: Option<[u8; 32]>,
     share: bool,
+    once: bool,
+    images: bool,
+    last_response: Option<Instant>,
     persistent: bool,
     version: Option<String>,
     since: Option<Instant>,
@@ -180,6 +212,8 @@ impl State {
 }
 pub struct View {
     pub online: bool,
+    pub once: bool,
+    pub images: bool,
     pub persistent: bool,
     pub checking: bool,
     pub usb_sleep: bool,
@@ -215,10 +249,17 @@ impl Link {
             None
         };
         // Bind permission to this pairing. A missing or unreadable grant defaults to off.
-        let persistent = phone.is_some_and(|id: [u8; 32]| {
-            load(&dir.join("allow.bin"))
-                .is_ok_and(|data| data.strip_prefix(b"ClipNear/allow/1/") == Some(&id[..]))
+        let saved = phone.and_then(|id: [u8; 32]| {
+            let data = load(&dir.join("allow.bin")).ok()?;
+            if data.strip_prefix(b"ClipNear/allow/2/") == Some(&id[..]) {
+                Some(true)
+            } else if data.strip_prefix(b"ClipNear/allow/1/") == Some(&id[..]) {
+                Some(false)
+            } else {
+                None
+            }
         });
+        let persistent = saved.is_some();
         let link = Arc::new(Self {
             dir,
             cert,
@@ -226,6 +267,7 @@ impl Link {
             state: Mutex::new(State {
                 phone,
                 share: persistent,
+                images: saved == Some(true),
                 persistent,
                 ..Default::default()
             }),
@@ -278,6 +320,8 @@ impl Link {
         let st = self.state.lock().unwrap();
         View {
             online: st.peer.is_some(),
+            once: st.once,
+            images: st.images,
             persistent: st.persistent,
             checking: st.checking,
             usb_sleep: st.usb_sleep,
@@ -329,6 +373,8 @@ impl Link {
         st.reconnects = 0;
         st.phone = None;
         st.share = false;
+        st.once = false;
+        st.images = false;
         st.until = None;
         st.stop();
         drop(st);
@@ -344,18 +390,24 @@ impl Link {
             other => other,
         }
     }
+    #[allow(dead_code)]
     pub fn set_sharing(&self, allow: bool, persistent: bool) -> io::Result<()> {
+        self.authorize(allow, persistent, false)
+    }
+    pub fn authorize(&self, allow: bool, persistent: bool, once: bool) -> io::Result<()> {
         let mut st = self.state.lock().unwrap();
         let id = st.phone.ok_or_else(error)?;
         if allow && persistent {
             save(
                 &self.dir.join("allow.bin"),
-                &[&b"ClipNear/allow/1/"[..], &id[..]].concat(),
+                &[&b"ClipNear/allow/2/"[..], &id[..]].concat(),
             )?;
         } else {
             self.clear_permission()?;
         }
         st.share = allow;
+        st.once = allow && once;
+        st.images = allow;
         st.persistent = allow && persistent;
         st.grant = st.grant.wrapping_add(1);
         if st.version.is_some() && !st.usb_sleep {
@@ -386,7 +438,20 @@ impl Link {
         } else {
             env!("CARGO_PKG_VERSION")
         };
-        format!("Windows {}  ·  Android {}\n手机更新包  {package}\n{}  ·  已重连 {} 次\n最近传输  {}\n最近断线  {}\n\n仅统计本次运行，不保存文字。",env!("CARGO_PKG_VERSION"),st.version.as_deref().unwrap_or("未知"),duration,st.reconnects,transfer,st.last_issue.unwrap_or("暂无"))
+        let response = st
+            .last_response
+            .map(|t| format!("{} 秒前", t.elapsed().as_secs()))
+            .unwrap_or_else(|| "暂无".into());
+        let status = if st.usb_sleep {
+            "USB 熄屏待机"
+        } else if st.checking {
+            "检测中"
+        } else if st.peer.is_some() {
+            "已连接"
+        } else {
+            "等待手机"
+        };
+        format!("Windows {}  ·  Android {}\n{status} · 最近回应 {response}\n手机更新包  {package}\n{}  ·  已重连 {} 次\n最近传输  {}\n最近断线  {}\n\n仅统计本次运行，不保存文字。",env!("CARGO_PKG_VERSION"),st.version.as_deref().unwrap_or("未知"),duration,st.reconnects,transfer,st.last_issue.unwrap_or("暂无"))
     }
     pub fn pasted(&self, peer: &Arc<Peer>) {
         let mut st = self.state.lock().unwrap();
@@ -394,34 +459,58 @@ impl Link {
             st.last_transfer = Some((Instant::now(), "手机 → 电脑"));
         }
     }
-    fn send_desktop(&self, s: &mut Tls, peer: &Arc<Peer>, grant: u64) -> io::Result<()> {
+    fn send_desktop(
+        &self,
+        s: &mut Tls,
+        peer: &Arc<Peer>,
+        grant: u64,
+        images: bool,
+        once: bool,
+    ) -> io::Result<()> {
         let started = Instant::now();
-        let value = match crate::desktop::read() {
+        let (header, bytes) = match crate::desktop::read(images) {
             Err(code) => return s.write_all(&[code]),
-            Ok(value) => Zeroizing::new(value),
+            Ok(Content::Text(value)) => {
+                if value.is_empty() {
+                    return s.write_all(&[3]);
+                }
+                if value.len() > 16384 {
+                    return s.write_all(&[6]);
+                }
+                if !valid(&value) {
+                    return s.write_all(&[7]);
+                }
+                (
+                    vec![1, (value.len() >> 8) as u8, value.len() as u8],
+                    Zeroizing::new(value.into_bytes()),
+                )
+            }
+            Ok(Content::Image(data)) => {
+                if !images || data.is_empty() || data.len() > crate::picture::MAX {
+                    return s.write_all(&[10]);
+                }
+                let mut head = vec![11];
+                head.extend_from_slice(&(data.len() as u32).to_be_bytes());
+                (head, Zeroizing::new(data))
+            }
         };
-        if value.is_empty() {
-            return s.write_all(&[3]);
-        }
-        if value.len() > 16384 {
-            return s.write_all(&[6]);
-        }
-        if !valid(&value) {
-            return s.write_all(&[7]);
-        }
-        let allowed = {
+        let allowed = || {
             let st = self.state.lock().unwrap();
-            st.share
+            (st.share || once)
                 && st.grant == grant
                 && st.current(peer)
-                && started.elapsed() < Duration::from_secs(4)
+                && started.elapsed() < Duration::from_secs(if images { 30 } else { 4 })
         };
-        if !allowed {
+        if !allowed() || !crate::desktop::unlocked() {
             return s.write_all(&[8]);
         }
-        s.write_all(&[1])?;
-        s.write_all(&(value.len() as u16).to_be_bytes())?;
-        s.write_all(value.as_bytes())?;
+        s.write_all(&header)?;
+        for block in bytes.chunks(65536) {
+            if !allowed() || (images && !crate::desktop::unlocked()) {
+                return Err(error());
+            }
+            s.write_all(block)?;
+        }
         let mut st = self.state.lock().unwrap();
         if st.current(peer) {
             st.last_transfer = Some((Instant::now(), "电脑 → 手机"));
@@ -483,7 +572,7 @@ impl Link {
             (self.changed)();
             return result;
         }
-        if !matches!(kind, 2 | 3 | 5..=12) {
+        if !matches!(kind, 2 | 3 | 5..=13) {
             return Err(error());
         }
         let model = if matches!(kind, 5..=7 | 9) {
@@ -582,7 +671,7 @@ impl Link {
                 drop(st);
                 return s.write_all(&[5]);
             }
-            if kind == 3 {
+            if matches!(kind, 3 | 13) {
                 // A one-shot pull must never replace or cancel the primary session.
                 let grant = st.grant;
                 let source = s.sock.peer_addr()?.ip();
@@ -590,9 +679,22 @@ impl Link {
                     .peer
                     .clone()
                     .filter(|p| st.share && p.socket.peer_addr().is_ok_and(|a| a.ip() == source));
+                let images = kind == 13 && st.images;
+                let once = st.once && active.is_some();
+                if once {
+                    st.share = false;
+                    st.once = false;
+                    st.images = false;
+                }
                 drop(st);
+                if once {
+                    if let Some(p) = active.as_ref() {
+                        p.signal()
+                    }
+                    (self.changed)();
+                }
                 return match active {
-                    Some(p) => self.send_desktop(&mut s, &p, grant),
+                    Some(p) => self.send_desktop(&mut s, &p, grant, images, once),
                     None => s.write_all(&[8]),
                 };
             }
@@ -605,6 +707,7 @@ impl Link {
             st.stop();
             st.version = version;
             st.since = Some(Instant::now());
+            st.last_response = st.since;
             st.model = model;
             st.peer = Some(peer.clone());
         }
@@ -733,6 +836,9 @@ impl Link {
                 };
                 let mut st = self.state.lock().unwrap();
                 let asleep = interval == u32::MAX;
+                if st.current(p) {
+                    st.last_response = Some(Instant::now());
+                }
                 if st.current(p) && (st.checking || st.usb_sleep != asleep) {
                     st.usb_sleep = asleep;
                     st.checking = false;
@@ -749,6 +855,7 @@ impl Link {
             if !st.current(p) {
                 return Err(error());
             }
+            st.last_response = Some(Instant::now());
             let (_, done) = st.pending.take().ok_or_else(error)?;
             let notify = std::mem::take(&mut st.checking);
             drop(st);
@@ -787,5 +894,10 @@ mod tests {
             assert!(reply(&mut &b[..]).is_err())
         }
         assert!(reply(&mut &[1, 0, 1, 10][..]).unwrap().is_err());
+        for size in [0u32, 20971521, u32::MAX, 32] {
+            let mut b = vec![11];
+            b.extend_from_slice(&size.to_be_bytes());
+            assert!(reply(&mut &b[..]).is_err());
+        }
     }
 }

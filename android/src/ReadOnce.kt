@@ -18,13 +18,18 @@ internal fun Context.unlocked() = getSystemService(PowerManager::class.java)!!.i
 
 private fun failure(code: Int) = byteArrayOf(code.toByte())
 
-private fun Context.readText(): ByteArray {
+private fun Context.readText(image:((android.net.Uri)->Unit)?): ByteArray {
     if (!unlocked()) return failure(2)
     val clip = getSystemService(ClipboardManager::class.java)!!.primaryClip ?: return failure(3)
     if (clip.description.extras?.getBoolean("android.content.extra.IS_SENSITIVE", false) == true)
         return failure(5)
     if (clip.itemCount != 1) return failure(3)
-    val text = clip.getItemAt(0).text ?: return failure(3)
+    val item=clip.getItemAt(0)
+    if(image!=null && item.uri!=null && clip.description.hasMimeType("image/*")) {
+        image(item.uri)
+        return failure(11)
+    }
+    val text = item.text ?: return failure(3)
     if (text.isEmpty()) return failure(3)
     if (text.length > 16384) return failure(6)
     if (text.any { it.isISOControl() || it == '\u2028' || it == '\u2029' }) return failure(7)
@@ -34,7 +39,7 @@ private fun Context.readText(): ByteArray {
 }
 
 // Called only from the authenticated link's worker, never from a clipboard listener.
-fun Context.readOnce(stillAllowed: () -> Boolean): ByteArray {
+fun Context.readOnce(image:((android.net.Uri)->Unit)?,stillAllowed: () -> Boolean): ByteArray {
     if (!unlocked()) return failure(2)
     if (!Settings.canDrawOverlays(this)) return failure(4)
     val handler = Handler(Looper.getMainLooper())
@@ -70,7 +75,7 @@ fun Context.readOnce(stillAllowed: () -> Boolean): ByteArray {
                     if (!hasWindowFocus() || !stillAllowed() || SystemClock.elapsedRealtime() >= deadline) {
                         finish(failure(4))
                     } else {
-                        val reply = try { readText() } catch (_: RuntimeException) { failure(3) }
+                        val reply = try { readText(image) } catch (_: RuntimeException) { failure(3) }
                         // Leave the badge visible briefly, without retaining input focus.
                         try {
                             val lp = layoutParams as WindowManager.LayoutParams

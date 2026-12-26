@@ -2,6 +2,7 @@
 mod desktop;
 mod identity;
 mod link;
+mod picture;
 mod ui;
 use std::{
     net::Ipv4Addr,

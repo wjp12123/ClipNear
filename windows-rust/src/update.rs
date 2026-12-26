@@ -234,7 +234,7 @@ mod tests {
     #[test]
     fn manifest_and_integrity() {
         let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
-        let data = format!("16\n0.2.0\n更新说明\n{digest}\n{digest}\n");
+        let data = format!("17\n0.2.0\n更新说明\n{digest}\n{digest}\n");
         let r = parse(data.as_bytes()).unwrap();
         assert!(r.code > BUILD && matches(b"abc", &r.digest) && !matches(b"abd", &r.digest));
         for invalid in [

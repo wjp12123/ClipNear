@@ -1,15 +1,33 @@
 // Local test adapter only. Separate binary. No LAN, user state or text injection.
+#[allow(dead_code)]
+#[path = "../src/picture.rs"]
+mod picture;
 mod desktop {
     use std::sync::{mpsc, Mutex};
     pub static DELAY: Mutex<Option<mpsc::Receiver<()>>> = Mutex::new(None);
-    pub fn read() -> Result<String, u8> {
+    pub fn unlocked() -> bool {
+        true
+    }
+    pub static IMAGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    pub fn read(images: bool) -> Result<crate::link::Content, u8> {
+        if IMAGE.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            if !images {
+                return Err(3);
+            }
+            use image::ImageEncoder;
+            let mut png = vec![];
+            image::codecs::png::PngEncoder::new(&mut png)
+                .write_image(&[16, 32, 48, 128], 1, 1, image::ExtendedColorType::Rgba8)
+                .unwrap();
+            return Ok(crate::link::Content::Image(png));
+        }
         let pending = DELAY.lock().unwrap().take();
         if let Some(rx) = pending {
             println!("reading");
             rx.recv_timeout(std::time::Duration::from_secs(4))
                 .map_err(|_| 4u8)?;
         }
-        Ok("测试文 🍏".into())
+        Ok(crate::link::Content::Text("测试文 🍏".into()))
     }
 }
 #[path = "../src/identity.rs"]
@@ -106,6 +124,14 @@ fn main() -> io::Result<()> {
                             "no"
                         }
                     ),
+                    "image" => {
+                        desktop::IMAGE.store(true, std::sync::atomic::Ordering::SeqCst);
+                        println!("ok")
+                    }
+                    "once" => {
+                        link.authorize(true, false, true).unwrap();
+                        println!("ok")
+                    }
                     "allow" | "deny" | "always" => {
                         link.set_sharing(input != "deny", input == "always")
                             .unwrap();
@@ -124,7 +150,11 @@ fn main() -> io::Result<()> {
                             println!(
                                 "{}",
                                 match reply {
-                                    Ok(v) if v == "测试文 🍏" => "text",
+                                    Ok(link::Received::Image(p))
+                                        if p.size == (1, 1)
+                                            && p.dib[124..] == [48, 32, 16, 128] =>
+                                        "image",
+                                    Ok(link::Received::Text(v)) if v == "测试文 🍏" => "text",
                                     Ok(_) => "mismatch",
                                     Err("连接已中断，请重试") => "dropped",
                                     Err(_) => "denied",

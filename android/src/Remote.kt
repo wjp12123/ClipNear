@@ -39,6 +39,20 @@ class Remote : Service() {
         var permission=0
             private set
         private var version=""
+        fun imagePeer()=active?.current?.takeIf { online && pictureVersion(version) && !it.isClosed }
+        val pendingImage get()=active?.offerSlot?.get()!=null
+        fun cancelImage() { active?.clearImage() }
+        fun offer(c:Context,peer:Socket,image:Photo) {
+            val r=active ?: return
+            if(peer!==imagePeer() || !c.unlocked() || !r.enabled) return c.feedback("连接已变更，请重新选择")
+            val expires=SystemClock.elapsedRealtime()+60000
+            r.offerSlot.set(Offer(peer,image,expires))
+            r.sendBroadcast(Intent(STATE).setPackage(r.packageName))
+            Handler(r.mainLooper).postDelayed({
+                if(r.offerSlot.get()?.expires==expires) r.clearImage()
+            },60000)
+            c.feedback("请在电脑按取用快捷键，60 秒内有效")
+        }
         fun diagnostics():String {
             val r=active ?: return "服务未运行"
             val now=SystemClock.elapsedRealtime()
@@ -46,7 +60,14 @@ class Remote : Service() {
             val transfer=if(r.transfer==0L) "暂无" else "${r.direction} · ${(now-r.transfer)/1000} 秒前"
             val link=r.currentNet?.label ?: if(r.usbDetected) "已检测到 USB 网卡" else "未检测到 USB 网卡"
             val standby=if(r.usbSession) " · 支持熄屏待机" else ""
-            return "$status\n$link$standby\nWindows ${version.ifEmpty { "未知" }}\n在线 ${uptime/60} 分 ${uptime%60} 秒 · 已重连 ${r.reconnects} 次\n最近传输  $transfer\n最近断线  ${r.lastIssue}\n\n最近连接事件\n${r.events.joinToString("\n").ifEmpty { "暂无" }}\n\n仅统计本次服务运行，不保存文字。"
+            val response=if(r.lastReceived==0L) "暂无" else "${(now-r.lastReceived)/1000} 秒前"
+            val hint=when {
+                needsNetwork->"请开启 USB 共享或连接同一局域网"
+                retrying->"检查电脑是否运行、网络隔离及防火墙"
+                checking->"正在等待原连接回应"
+                else->""
+            }
+            return "$status\n最近回应  $response\n$hint\n$link$standby\nWindows ${version.ifEmpty { "未知" }}\n在线 ${uptime/60} 分 ${uptime%60} 秒 · 已重连 ${r.reconnects} 次\n最近传输  $transfer\n最近断线  ${r.lastIssue}\n\n最近连接事件\n${r.events.joinToString("\n").ifEmpty { "暂无" }}\n\n仅统计本次服务运行，不保存文字。"
         }
         private const val RETRY = "app.clipnear.RETRY"
         private const val STOP = "app.clipnear.STOP"
@@ -77,7 +98,7 @@ class Remote : Service() {
                 ctx.feedback("请先启用 ClipNear 并连接电脑")
                 return
             }
-            if(permission==10) return ctx.feedback("请先在电脑允许手机取文")
+            if(permission==10) return ctx.feedback("请先在电脑允许手机读取")
             service.fetchText()
         }
         @Volatile var status = "未运行"
@@ -93,6 +114,14 @@ class Remote : Service() {
                 }
             }
         }
+    }
+    private data class Offer(val peer:Socket,val photo:Photo,val expires:Long)
+    private val offerSlot=java.util.concurrent.atomic.AtomicReference<Offer?>()
+    private val sending=java.util.concurrent.atomic.AtomicBoolean()
+    private fun clearImage():Offer? {
+        val old=offerSlot.getAndSet(null)
+        if(old!=null) sendBroadcast(Intent(STATE).setPackage(packageName))
+        return old
     }
     private val fetches=FetchSlot()
     private val events=ArrayDeque<String>()
@@ -115,15 +144,17 @@ class Remote : Service() {
         val primary=current ?: return feedback("请先连接电脑")
         val net=currentNet ?: return feedback("请先连接电脑")
         val ip=primary.inetAddress?.hostAddress ?: return feedback("连接已断开")
-        val request=fetches.begin(SystemClock.elapsedRealtime()) ?: return feedback("正在取电脑文字")
+        val images=pictureVersion(version)
+        val limit=if(images) 30000L else FetchSlot.TIMEOUT
+        val request=fetches.begin(SystemClock.elapsedRealtime(),limit) ?: return feedback("正在取电脑内容")
         val handler=Handler(mainLooper)
         val timeout=Runnable {
             if(fetches.cancel(request) && live && unlocked()) {
-                feedback("取文超时，请重试")
+                feedback("传输超时，请重试")
                 checkConnection(true)
             }
         }
-        handler.postDelayed(timeout,FetchSlot.TIMEOUT)
+        handler.postDelayed(timeout,limit)
         fun allowed() = live && enabled && current===primary && !primary.isClosed &&
             currentNet==net && available(net) && unlocked() &&
             fetches.current(request,SystemClock.elapsedRealtime())
@@ -134,11 +165,14 @@ class Remote : Service() {
                 try {
                     connect(ip,creds.copyOfRange(0,32),net) { fetches.attach(request,it) }.use { socket ->
                         if (!allowed()) throw IOException()
-                        socket.soTimeout=4000
+                        socket.soTimeout=if(images) 10000 else 4000
                         val out=socket.outputStream
-                        out.write(3)
+                        out.write(if(images)13 else 3)
                         out.write(creds,32,32)
-                        readDesktop(java.io.DataInputStream(socket.inputStream))
+                        when(val content=readContent(DataInputStream(socket.inputStream),images)) {
+                            is Received.Text -> content.value
+                            is Received.Image -> Photo(content.data).also { it.preview().recycle() }
+                        }
                     }
                 } finally { creds.fill(0) }
             }
@@ -146,10 +180,17 @@ class Remote : Service() {
                 handler.removeCallbacks(timeout)
                 val valid=allowed()
                 if (!fetches.cancel(request) || !live) return@post
-                if (!valid) return@post feedback("取文已取消，请保持解锁和连接后重试")
-                result.fold({ if(copyDesktop(it)) transferred("电脑 → 手机") }, {
+                if (!valid) return@post feedback("传输已取消，请保持解锁和连接后重试")
+                result.fold({ value ->
+                    if(value is Photo) {
+                        if(ImageProvider.copy(this,value)){
+                            transferred("电脑 → 手机 · 图片")
+                            feedback("图片已复制，5 分钟内可粘贴或在首页保存")
+                        } else feedback("图片复制失败，请在应用内重试")
+                    } else if(value is String && copyDesktop(value)) transferred("电脑 → 手机")
+                }, {
                     if(it !is DesktopDenied) checkConnection(true)
-                    feedback((it as? DesktopDenied)?.message ?: "取文失败，请检查连接和电脑端版本")
+                    feedback((it as? DesktopDenied)?.message ?: "传输失败，请检查连接和电脑端版本")
                 })
             }
         },"clipnear-fetch").start()
@@ -199,6 +240,7 @@ class Remote : Service() {
         override fun onReceive(context: Context, intent: Intent) {
             if (intent.action==Intent.ACTION_SCREEN_OFF) {
                 fetches.cancel()
+                clearImage()
                 if(live && enabled && usbSession) {
                     val socket=current ?: return
                     val path=currentNet ?: return
@@ -228,7 +270,7 @@ class Remote : Service() {
         fun ready()=live && enabled && online && current===primary && !primary.isClosed &&
             currentNet?.network!=null && version.isNotEmpty() &&
             routes.canSwitch(SystemClock.elapsedRealtime(),power.isInteractive,
-                probing!=null || fetches.busy || updating.get()!=0)
+                probing!=null || fetches.busy || sending.get() || offerSlot.get()!=null || updating.get()!=0)
         val now=SystemClock.elapsedRealtime()
         if(scanning || now<nextScan || !ready()) return
         nextScan=now+2000L
@@ -339,7 +381,7 @@ class Remote : Service() {
         val open = PendingIntent.getActivity(this,0,Intent(this,Main::class.java),PendingIntent.FLAG_IMMUTABLE)
         val stop = PendingIntent.getService(this,1,Intent(this,Remote::class.java).setAction(STOP),PendingIntent.FLAG_IMMUTABLE)
         return Notification.Builder(this,CHANNEL).setSmallIcon(R.drawable.notice)
-            .setContentTitle("ClipNear  ·  " + text).setContentText("双向按需取文 · 仅限配对设备")
+            .setContentTitle("ClipNear  ·  " + text).setContentText("按需传输文字和图片 · 仅限配对设备")
             .setOngoing(true).setOnlyAlertOnce(true).setContentIntent(open)
             .addAction(Notification.Action.Builder(null as android.graphics.drawable.Icon?,"暂停",stop).build()).build()
     }
@@ -352,8 +394,9 @@ class Remote : Service() {
                     recordEvent(text)
                 }
                 if(next!=Phase.ONLINE && phase==Phase.ONLINE) {
-                    lastIssue=text.substringBefore("，")
-                    recordEvent(lastIssue)
+                    val reason=text.substringBefore("，")
+                    if(!text.startsWith("USB 已验证")) lastIssue=reason
+                    recordEvent(reason)
                 }
                 permission=grant
                 version=pcVersion
@@ -412,6 +455,7 @@ class Remote : Service() {
         version=""
         active=null
         live=false
+        clearImage()
         unregisterReceiver(screen)
         stopWatching?.invoke()
         cm.unregisterNetworkCallback(callback)
@@ -426,6 +470,44 @@ class Remote : Service() {
     private fun usable(caps:NetworkCapabilities) = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
         caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
 
+    private fun respond(out:OutputStream,images:Boolean):Boolean {
+        val peer=current ?: throw IOException()
+        val started=SystemClock.elapsedRealtime()
+        fun allowed()=live && enabled && current===peer && !peer.isClosed && unlocked() &&
+            SystemClock.elapsedRealtime()-started<30000
+        if(!allowed()){out.write(2);return false}
+        val offer=clearImage()
+        if(offer!=null && (offer.peer!==peer || offer.expires<=started || !images)) {
+            out.write(9);return false
+        }
+        var image=offer?.photo
+        var uri:android.net.Uri?=null
+        if(image==null) {
+            val capture:((android.net.Uri)->Unit)?=if(images) ({ value->uri=value }) else null
+            val reply=readOnce(capture,::allowed)
+            try {
+                if(reply[0].toInt()!=11) {
+                    if(!allowed()){out.write(2);return false}
+                    out.write(reply)
+                    if(reply[0].toInt()==1) Handler(mainLooper).post { if(live) transferred("手机 → 电脑") }
+                    return false
+                }
+            } finally { reply.fill(0) }
+            image=try { loadPhoto(checkNotNull(uri)) }
+                catch(_:TooLarge){out.write(10);return false}
+                catch(_:Exception){out.write(9);return false}
+        }
+        if(!allowed()){out.write(2);return false}
+        val bytes=image.bytes
+        out.write(11)
+        DataOutputStream(out).writeInt(bytes.size)
+        for(offset in bytes.indices step 65536) {
+            if(!allowed()) throw IOException()
+            out.write(bytes,offset,minOf(65536,bytes.size-offset))
+        }
+        Handler(mainLooper).post { if(live) transferred("手机 → 电脑 · 图片") }
+        return true
+    }
     private fun runLink() {
         val creds=try { credentials() } catch (_: Exception) { update("配对信息失效，请解除后重试",Phase.INVALID); return }
         val pin=creds.copyOfRange(0,32)
@@ -575,10 +657,9 @@ class Remote : Service() {
                                 }
                                 0 -> out.write(response)
                                 1 -> {
-                                    val reply=readOnce { live && enabled && current?.isClosed==false }
+                                    sending.set(true)
                                     try {
-                                        if (!live || !enabled) return
-                                        out.write(reply)
+                                        respond(out,pictureVersion(pcVersion))
                                         // A hotkey and a wake can share one desktop event. Confirm
                                         // the screen state again if the read arrived before the heartbeat.
                                         if(idleTimeout==0 && power.isInteractive) {
@@ -587,8 +668,7 @@ class Remote : Service() {
                                                 if(live && enabled && current===peer && idleTimeout==0) checkConnection(true)
                                             }
                                         }
-                                        if(reply[0].toInt()==1) Handler(mainLooper).post { if(live) transferred("手机 → 电脑") }
-                                    } finally { reply.fill(0) }
+                                    } finally { sending.set(false) }
                                 }
                                 else -> throw IOException()
                             }
@@ -611,6 +691,7 @@ class Remote : Service() {
                     probing=null
                     current=null
                     currentNet=null
+                    clearImage()
                     fetches.cancel()
                 }
                 if (established || negotiate || usbRequest.get()!=null) break
