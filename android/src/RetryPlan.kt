@@ -15,6 +15,7 @@ class RetryPlan {
     fun failed(screenOff:Boolean=false,knownUsb:Boolean=false): Long {
         asleep=screenOff
         val cap=when {
+            screenOff && failures>=10 -> 120L
             knownUsb && screenOff -> 15L
             knownUsb -> 5L
             screenOff -> 120L
@@ -24,8 +25,22 @@ class RetryPlan {
         failures++
         return seconds
     }
-    fun connected() { failures=0 }
+    // A successful hello followed by an immediate EOF must not defeat backoff.
+    private var opened=0L
+    fun connected(now:Long) { opened=now }
+    fun disconnected(now:Long) {
+        if(now-opened>=30000L) { failures=0; asleep=false }
+    }
     fun wake() { if (failures>0) failures=1 }
+}
+
+// Timestamps use elapsedRealtime, including device sleep. A cooldown changes order,
+// never eligibility: a working USB route can still rescue a failed LAN.
+class RoutePlan {
+    @Volatile private var avoidUntil=0L
+    fun usbLost(now:Long) { avoidUntil=now+60000L }
+    fun preferLan(now:Long)=now<avoidUntil
+    fun canSwitch(now:Long,awake:Boolean,busy:Boolean)=awake && !busy && !preferLan(now)
 }
 
 // Try the newest protocol twice before falling back on a pinned peer closing the handshake.

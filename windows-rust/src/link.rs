@@ -20,7 +20,7 @@ use windows_sys::Win32::{
     System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects},
 };
 use zeroize::Zeroizing;
-pub const BUILD: u32 = 14;
+pub const BUILD: u32 = 15;
 const APK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ClipNear.apk"));
 type Tls = StreamOwned<ServerConnection, TcpStream>;
 pub type Reply = Result<String, &'static str>;
@@ -483,7 +483,7 @@ impl Link {
             (self.changed)();
             return result;
         }
-        if !matches!(kind, 2 | 3 | 5..=11) {
+        if !matches!(kind, 2 | 3 | 5..=12) {
             return Err(error());
         }
         let model = if matches!(kind, 5..=7 | 9) {
@@ -527,6 +527,16 @@ impl Link {
             let mut st = self.state.lock().unwrap();
             if !st.phone.is_some_and(|v| bool::from(v.ct_eq(&digest))) {
                 return Err(error());
+            }
+            if kind == 12 {
+                // The alternate route has a different source IP. Authenticate it without
+                // replacing the active connection, waking it or reading either clipboard.
+                let ready = st.version.is_some()
+                    && st.peer.is_some()
+                    && st.pending.is_none()
+                    && !st.checking;
+                drop(st);
+                return s.write_all(&[if ready { 5 } else { 8 }]);
             }
             if matches!(kind, 10 | 11) {
                 let source = s.sock.peer_addr()?.ip();

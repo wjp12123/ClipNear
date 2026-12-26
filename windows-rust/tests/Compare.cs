@@ -144,7 +144,7 @@ class Compare {
     static SslStream Modern(int expected,byte kind=7){
         var s=NamedConnect(kind);
         int n=s.ReadByte();
-        Check(n>0 && n<=32 && Encoding.ASCII.GetString(new BinaryReader(s).ReadBytes(n))=="0.3.0-test5","desktop version");
+        Check(n>0 && n<=32 && Encoding.ASCII.GetString(new BinaryReader(s).ReadBytes(n))=="0.3.0-test6","desktop version");
         Check(s.ReadByte()==expected,"initial grant");
         return s;
     }
@@ -156,8 +156,8 @@ class Compare {
                 s.Write(new byte[]{kind}.Concat(token).ToArray(),0,33);
                 if(String.IsNullOrEmpty(file)){Check(s.ReadByte()==8,"no bundled APK");continue;}
                 var reader=new BinaryReader(s);
-                Check(reader.ReadByte()==5 && IPAddress.NetworkToHostOrder(reader.ReadInt32())==14,"update code");
-                Check(Encoding.ASCII.GetString(reader.ReadBytes(reader.ReadByte()))=="0.3.0-test5","update name");
+                Check(reader.ReadByte()==5 && IPAddress.NetworkToHostOrder(reader.ReadInt32())==15,"update code");
+                Check(Encoding.ASCII.GetString(reader.ReadBytes(reader.ReadByte()))=="0.3.0-test6","update name");
                 int size=IPAddress.NetworkToHostOrder(reader.ReadInt32());
                 var apk=File.ReadAllBytes(file);
                 Check(size==apk.Length && size<=16*1024*1024,"update size");
@@ -167,7 +167,25 @@ class Compare {
         }
         Console.WriteLine(String.IsNullOrEmpty(file) ? "PASS no bundled APK" : "PASS paired update check and download without clipboard permission");
     }
+    static void RouteCheck(bool ready){
+        using(var s=Open()){
+            s.Write(new byte[]{12}.Concat(token).ToArray(),0,33);
+            Check(s.ReadByte()==(ready?5:8),"route preflight requires idle primary");
+        }
+    }
     static void UsbSleep(){
+        RouteCheck(false);
+        Check(Rejected(12,new byte[32]),"unpaired route denied");
+        using(var wifi=Modern(10)){
+            RouteCheck(true);
+            Send("read");
+            Check(wifi.ReadByte()==1,"pending during preflight");
+            RouteCheck(false);
+            wifi.Write(frame,0,frame.Length);
+            Check(Receive()=="text","preflight preserved in-flight pull");
+            Pull(wifi);
+        }
+        WaitState("paired");
         using(var offline=Open()){
             offline.Write(new byte[]{11}.Concat(token).ToArray(),0,33);
             Check(offline.ReadByte()==8,"no update without primary");
@@ -178,6 +196,8 @@ class Compare {
             for(int i=0;i<50 && Ask("sleep")!="yes";i++)Thread.Sleep(20);
             Check(Ask("sleep")=="yes","USB sleep entered");
             LocalUpdate();
+            RouteCheck(true);
+            Check(Ask("sleep")=="yes","preflight preserves standby");
             Check(Ask("allow")=="ok","grant while sleeping");
             Thread.Sleep(66000);
             Check(Ask("sleep")=="yes" && Ask("health")=="online","survived former idle timeout");
@@ -198,7 +218,20 @@ class Compare {
             Pull(s);
         }
         WaitState("paired");
-        Console.WriteLine("PASS USB sleep, wake, disconnect and first pull");
+        for(int i=0;i<12;i++){
+            using(var wifi=Modern(10)){
+                RouteCheck(true);
+                using(var usb=Modern(10,9)){
+                    Check(usb.ReadByte()==10,"USB handover status");
+                    usb.WriteByte(0);
+                    Pull(usb);
+                }
+            }
+            WaitState("paired");
+            using(var fallback=Modern(10)) Pull(fallback);
+            WaitState("paired");
+        }
+        Console.WriteLine("PASS USB sleep, wake, disconnect and 12 handovers with fallback");
     }
     static void ModernSession(string exe){
         using(var s=Modern(10)){

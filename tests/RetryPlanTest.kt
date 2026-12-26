@@ -1,6 +1,40 @@
 package app.clipnear
 
 fun main() {
+    val routes=RoutePlan()
+    check(routes.canSwitch(1,true,false))
+    check(!routes.canSwitch(1,false,false) && !routes.canSwitch(1,true,true))
+    routes.usbLost(5000)
+    check(routes.preferLan(64999) && !routes.canSwitch(64999,true,false))
+    check(!routes.preferLan(65000) && routes.canSwitch(65000,true,false))
+    val unstable=RetryPlan()
+    repeat(50) { i ->
+        val now=i*1000L
+        unstable.connected(now)
+        unstable.disconnected(now+500)
+        val delay=unstable.failed(true,true)
+        if(i>=10) check(delay==120L)
+    }
+    unstable.connected(100000)
+    unstable.disconnected(130000)
+    check(unstable.failed(true,true)==1L)
+    val week=7L*24*3600*1000
+    check(!expired(week,idleLimit(9,9)) && shouldProbe(true,week,false,true))
+    check(!routes.canSwitch(week,false,false) && routes.canSwitch(week,true,false))
+    // 7 virtual days of an absent desktop. No tight retry loop and a wake
+    // must not inherit the final two-minute delay.
+    val offline=RetryPlan()
+    var elapsed=0L
+    var attempts=0
+    while(elapsed<week) {
+        val pause=offline.failed(true,true)
+        check(pause in 1L..120L)
+        elapsed+=pause*1000L
+        attempts++
+    }
+    check(attempts in 5040..5050)
+    offline.wake()
+    check(offline.discover && offline.failed(false,true)==2L)
     val missing=RetryPlan()
     check(List(5){missing.networkWait(false)}==listOf(3L,10L,30L,900L,900L))
     check(missing.networkWait(true)==3L)
@@ -54,10 +88,12 @@ fun main() {
     plan.wake()
     check(plan.discover)
     check(plan.failed()==2L)
-    plan.connected()
+    plan.connected(1000)
+    plan.disconnected(31000)
     check(!plan.discover)
     check(plan.failed()==1L)
-    plan.connected()
+    plan.connected(1000)
+    plan.disconnected(31000)
     check((1..9).map { plan.failed(true) }==listOf(1L,2L,4L,8L,16L,32L,64L,120L,120L))
     check(plan.failed(true)==120L && !plan.discover)
     repeat(3){plan.failed(true)}

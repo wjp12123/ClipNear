@@ -8,6 +8,7 @@ class FetchSlot {
     class Request(val deadline:Long)
     @Volatile private var active:Request?=null
     private var socket:Socket?=null
+    val busy get()=active!=null
 
     @Synchronized fun begin(now:Long):Request? {
         active?.let {

@@ -61,6 +61,7 @@ class Remote : Service() {
                 r.currentNet==path && r.available(path) && r.unlocked())
             validate()
             val creds=r.credentials()
+            r.updating.incrementAndGet()
             try {
                 return connect(ip,creds.copyOfRange(0,32),path) { validate() }.use { socket ->
                     validate()
@@ -68,7 +69,7 @@ class Remote : Service() {
                     socket.outputStream.write(creds,32,32)
                     readLocalUpdate(socket.inputStream,expected,output).also { validate() }
                 }
-            } finally { creds.fill(0) }
+            } finally { r.updating.decrementAndGet(); creds.fill(0) }
         }
         fun fetch(ctx: Context) {
             val service=active
@@ -159,6 +160,11 @@ class Remote : Service() {
     @Volatile private var current: Socket? = null
     @Volatile private var currentNet: Route? = null
     @Volatile private var usbDetected=false
+    private val routes=RoutePlan()
+    private val updating=java.util.concurrent.atomic.AtomicInteger()
+    private val handoff=java.util.concurrent.atomic.AtomicReference<Pair<UsbLink,String>?>()
+    private var scanning=false
+    private var nextScan=0L
     private val usbRequest=java.util.concurrent.atomic.AtomicReference<String?>()
     private var stopWatching:(()->Unit)?=null
     private fun available(path:Route)=path.network==null || cm.activeNetwork==path.network
@@ -204,11 +210,64 @@ class Remote : Service() {
             }
             if (!live || !enabled) return
             if(intent.action==Intent.ACTION_POWER_DISCONNECTED && currentNet?.usb!=null) reconnect()
-            else checkConnection()
+            else checkConnection(force=usbSession && intent.action==Intent.ACTION_SCREEN_ON)
             if(intent.action==Intent.ACTION_POWER_CONNECTED) {
-                Handler(mainLooper).postDelayed({ if(live && enabled && current==null) wake.release() },3000)
-            }
+                for(delay in listOf(3000L,10000L)) Handler(mainLooper).postDelayed({
+                    if(live && enabled) {
+                        if(current==null) wake.release() else considerUsb()
+                    }
+                },delay)
+            } else if(intent.action==Intent.ACTION_USER_PRESENT) considerUsb()
         }
+    }
+
+    // Main-thread triggers only. Keep the working LAN session until the paired PC
+    // answers over USB. No periodic timer, no discovery while the screen is off.
+    private fun considerUsb() {
+        val primary=current ?: return
+        fun ready()=live && enabled && online && current===primary && !primary.isClosed &&
+            currentNet?.network!=null && version.isNotEmpty() &&
+            routes.canSwitch(SystemClock.elapsedRealtime(),power.isInteractive,
+                probing!=null || fetches.busy || updating.get()!=0)
+        val now=SystemClock.elapsedRealtime()
+        if(scanning || now<nextScan || !ready()) return
+        nextScan=now+2000L
+        scanning=true
+        Thread({
+            val usb=usbLink()
+            val address=if(usb==null) null else runCatching {
+                val path=Route(null,usb)
+                val hosts=linkedSetOf<String>()
+                runCatching { findComputer(path,InetAddress.getByName(usb.broadcast)) }.getOrNull()?.let { hosts.addAll(it) }
+                prefs.getString("usb_ip",null)?.takeIf(usb::accepts)?.let { hosts.add(it) }
+                val creds=credentials()
+                try {
+                    hosts.firstOrNull { ip ->
+                        if(!live || current!==primary || !power.isInteractive) return@runCatching null
+                        try {
+                            connect(ip,creds.copyOfRange(0,32),path) {}.use { socket ->
+                                socket.soTimeout=2000
+                                socket.outputStream.write(12)
+                                socket.outputStream.write(creds,32,32)
+                                socket.inputStream.read()==5
+                            }
+                        } catch (_:IOException) { false }
+                    }
+                } finally { creds.fill(0) }
+            }.getOrNull()
+            Handler(mainLooper).post {
+                scanning=false
+                if(usb==null || !ready()) return@post
+                if(address==null) {
+                    nextScan=SystemClock.elapsedRealtime()+30000
+                    recordEvent("USB 验证未通过，保留局域网")
+                } else {
+                    handoff.set(usb to address)
+                    update("USB 已验证，正在切换",Phase.CONNECTING)
+                    reconnect(primary)
+                }
+            }
+        },"clipnear-route").start()
     }
     private var probeId=0L
     private var probeStarted=0L
@@ -269,9 +328,10 @@ class Remote : Service() {
             }
         },"clipnear-probe").start()
     }
-    private fun reconnect() {
+    private fun reconnect(expected:Socket?=current) {
+        if(expected!==current) return
         fetches.cancel()
-        try { current?.close() } catch (_: IOException) {}
+        try { expected?.close() } catch (_: IOException) {}
         wake.release()
     }
     override fun onBind(intent: Intent?) = null
@@ -320,6 +380,7 @@ class Remote : Service() {
                     val link=currentNet?.usb
                     if(link!=null && link.name !in names) reconnect()
                     else if(current==null) wake.release()
+                    else if(names.any(::usbName)) considerUsb()
                 }
             }
         }.getOrNull()
@@ -340,7 +401,10 @@ class Remote : Service() {
             worker=Thread({ runLink() },"clipnear-link").apply { start() }
         } else if (intent?.action==RETRY && lastReceived==0L) {
             reconnect()
-        } else checkConnection()
+        } else {
+            checkConnection()
+            considerUsb()
+        }
         return START_STICKY
     }
     override fun onDestroy() {
@@ -376,16 +440,19 @@ class Remote : Service() {
             val network=cm.activeNetwork?.takeIf { cm.getNetworkCapabilities(it)?.let(::usable)==true }
             val savedUsb=usb?.let { prefs.getString("usb_ip",null)?.takeIf(it::accepts) }
             val manual=usbRequest.getAndSet(null)
+            val target=handoff.getAndSet(null)?.takeIf { it.first==usb && power.isInteractive }
             val hosts=linkedSetOf<Pair<Route,String>>()
-            next?.takeIf { (path,_) -> (path.usb==null || path.usb==usb) && available(path) }?.let { hosts.add(it) }
+            if(manual==null && target!=null) hosts.add(Route(null,target.first) to target.second)
+            val lanFirst=target==null && routes.preferLan(SystemClock.elapsedRealtime())
+            if(manual==null && target==null) next?.takeIf { (path,_) -> (path.usb==null || path.usb==usb) && available(path) }?.let { hosts.add(it) }
             next=null
             if(manual!=null) {
                 // One explicit attempt if the OS hides the downstream interface.
                 hosts.add(Route(null,usb?.takeIf { it.accepts(manual) }) to manual)
-            } else if(hosts.isEmpty()) {
-                if (usb!=null) {
+            } else if(hosts.isEmpty() || target!=null) {
+                if (usb!=null && target==null) {
                     val path=Route(null,usb)
-                    if((savedUsb==null && (usb!=previousUsb || woke)) || retry.discover) {
+                    if((!lanFirst || network==null || savedUsb==null) && ((savedUsb==null && (usb!=previousUsb || woke)) || retry.discover)) {
                         try {
                             findComputer(path,InetAddress.getByName(usb.broadcast)).forEach { hosts.add(path to it) }
                         } catch (_:Exception) {}
@@ -394,7 +461,7 @@ class Remote : Service() {
                 }
                 if(network!=null) {
                     val path=Route(network)
-                    if(retry.discover) {
+                    if(retry.discover && target==null) {
                         try {
                             val broadcast=cm.getLinkProperties(network)?.interfaceName?.let { NetworkInterface.getByName(it) }
                                 ?.interfaceAddresses?.firstNotNullOfOrNull { it.broadcast } ?: InetAddress.getByName("255.255.255.255")
@@ -416,7 +483,7 @@ class Remote : Service() {
             retry.networkFound()
             var negotiate=false
             var issue=if(usb!=null) "USB 未发现电脑" else "连接中断"
-            for ((net,ip) in hosts) {
+            for ((net,ip) in if(lanFirst) hosts.sortedBy { it.first.usb!=null } else hosts) {
                 if (!live || !enabled || usbRequest.get()!=null) break
                 if(!available(net)) continue
                 currentNet=net
@@ -470,7 +537,8 @@ class Remote : Service() {
                         idleTimeout=idleLimit(0)
                         socket.soTimeout=idleTimeout
                         lastReceived=SystemClock.elapsedRealtime()
-                        retry.connected()
+                        retry.connected(lastReceived)
+                        if(net.network!=null) Handler(mainLooper).postDelayed({ considerUsb() },2500)
                         update("已连接 · ${net.label}",Phase.ONLINE,pc,pcVersion,grant)
                         while (live && enabled) {
                             val command=input.read()
@@ -492,6 +560,9 @@ class Remote : Service() {
                                         reportProbe(received)
                                     }
                                 }
+                            }
+                            if(net.network!=null && statusFrame && power.isInteractive) {
+                                Handler(mainLooper).post { considerUsb() }
                             }
                             when (command) {
                                 in 10..12 -> {
@@ -532,6 +603,9 @@ class Remote : Service() {
                     }
                     issue=linkIssue(e)
                 } finally {
+                    val now=SystemClock.elapsedRealtime()
+                    if(established) retry.disconnected(now)
+                    if(net.usb!=null && (established || target!=null)) routes.usbLost(now)
                     lastReceived=0L
                     usbSession=false
                     probing=null
@@ -542,7 +616,7 @@ class Remote : Service() {
                 if (established || negotiate || usbRequest.get()!=null) break
             }
             if (live && enabled) {
-                if(usbRequest.get()!=null) continue
+                if(usbRequest.get()!=null || handoff.get()!=null) continue
                 if(negotiate) {
                     wake.tryAcquire(300,TimeUnit.MILLISECONDS)
                     continue
