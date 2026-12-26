@@ -56,6 +56,27 @@ pub fn read(images: bool) -> Result<Content, u8> {
     }
 }
 
+// Missing optional markers are neutral. A malformed or unreadable marker
+// must never be interpreted as an explicit opt-in.
+fn marker_allows(data: &[u8]) -> bool {
+    data.get(..4) == Some(&1u32.to_le_bytes())
+}
+#[cfg(test)]
+#[test]
+fn privacy_marker_values() {
+    assert!(marker_allows(&1u32.to_le_bytes()));
+    assert!(marker_allows(&[1, 0, 0, 0, 0, 0, 0, 0]));
+    for sample in [
+        &[][..],
+        &[1],
+        &[1, 0, 0],
+        &[0, 0, 0, 0],
+        &[2, 0, 0, 0],
+        &[1, 0, 1, 0],
+    ] {
+        assert!(!marker_allows(sample));
+    }
+}
 unsafe fn read_open(images: bool) -> Result<Clipboard, u8> {
     // Respect clipboard-manager exclusions, including password manager hints.
     for name in [
@@ -86,7 +107,7 @@ unsafe fn read_open(images: bool) -> Result<Clipboard, u8> {
         if p.is_null() {
             return Err(5);
         }
-        let allowed = p.read_unaligned() == 1;
+        let allowed = marker_allows(std::slice::from_raw_parts(p.cast::<u8>(), 4));
         GlobalUnlock(h);
         if !allowed {
             return Err(5);

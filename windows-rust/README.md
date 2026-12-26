@@ -1,6 +1,6 @@
-# ClipNear Windows 0.4.0-test1
+# ClipNear Windows 0.4.0-test2
 
-Windows 10/11 x64，原生 Win32 窗口和托盘。对接 Android 0.4.0-test1，兼容 Android 0.1.2，协议和本地配对格式与旧 Windows 版兼容。首次启动请直接运行 ClipNear.exe。单击托盘图标打开面板，右键管理自启动或退出。
+Windows 10/11 x64，原生 Win32 窗口和托盘。对接 Android 0.4.0-test2，兼容 Android 0.1.2，协议和本地配对格式与旧 Windows 版兼容。首次启动请直接运行 ClipNear.exe。单击托盘图标打开面板，右键管理自启动或退出。
 
 ## 构建
 

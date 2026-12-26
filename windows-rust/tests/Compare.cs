@@ -129,11 +129,11 @@ class Compare {
         Check(Rejected(1,nonce),"second pair");
         Check(Rejected(2,nonce),"unknown device");
     }
-    static SslStream NamedConnect(byte kind){
+    static SslStream NamedConnect(byte kind,string version="0.2.0"){
             var s=Open();
             var model=Encoding.UTF8.GetBytes("测试手机");
             var msg=new byte[]{kind}.Concat(token).Concat(new[]{(byte)model.Length}).Concat(model).ToArray();
-            if(kind==7 || kind==9) msg=msg.Concat(new byte[]{5}).Concat(Encoding.ASCII.GetBytes("0.2.0")).ToArray();
+            if(kind==7 || kind==9) msg=msg.Concat(new byte[]{(byte)version.Length}).Concat(Encoding.ASCII.GetBytes(version)).ToArray();
             s.Write(msg,0,msg.Length);
             Check(s.ReadByte()==5,"named hello");
             var n=s.ReadByte();
@@ -141,10 +141,10 @@ class Compare {
             Check(Ask("model")=="true","phone label");
             return s;
     }
-    static SslStream Modern(int expected,byte kind=7){
-        var s=NamedConnect(kind);
+    static SslStream Modern(int expected,byte kind=7,string version="0.2.0"){
+        var s=NamedConnect(kind,version);
         int n=s.ReadByte();
-        Check(n>0 && n<=32 && Encoding.ASCII.GetString(new BinaryReader(s).ReadBytes(n))=="0.4.0-test1","desktop version");
+        Check(n>0 && n<=32 && Encoding.ASCII.GetString(new BinaryReader(s).ReadBytes(n))=="0.4.0-test2","desktop version");
         Check(s.ReadByte()==expected,"initial grant");
         return s;
     }
@@ -156,8 +156,8 @@ class Compare {
                 s.Write(new byte[]{kind}.Concat(token).ToArray(),0,33);
                 if(String.IsNullOrEmpty(file)){Check(s.ReadByte()==8,"no bundled APK");continue;}
                 var reader=new BinaryReader(s);
-                Check(reader.ReadByte()==5 && IPAddress.NetworkToHostOrder(reader.ReadInt32())==16,"update code");
-                Check(Encoding.ASCII.GetString(reader.ReadBytes(reader.ReadByte()))=="0.4.0-test1","update name");
+                Check(reader.ReadByte()==5 && IPAddress.NetworkToHostOrder(reader.ReadInt32())==17,"update code");
+                Check(Encoding.ASCII.GetString(reader.ReadBytes(reader.ReadByte()))=="0.4.0-test2","update name");
                 int size=IPAddress.NetworkToHostOrder(reader.ReadInt32());
                 var apk=File.ReadAllBytes(file);
                 Check(size==apk.Length && size<=16*1024*1024,"update size");
@@ -172,6 +172,24 @@ class Compare {
             s.Write(new byte[]{12}.Concat(token).ToArray(),0,33);
             Check(s.ReadByte()==(ready?5:8),"route preflight requires idle primary");
         }
+    }
+    static void PreciseGrants(){
+        using(var primary=Modern(10,7,"0.4.0-test2")){
+            Check(Ask("allow")=="ok" && primary.ReadByte()==15,"runtime grant distinct");primary.WriteByte(0);
+            Check(Ask("once")=="ok" && primary.ReadByte()==13,"one request grant distinct");primary.WriteByte(0);
+            Check(Ask("hold")=="ok","pause first reader");
+            using(var first=Open()){
+                first.Write(new byte[]{13}.Concat(token).ToArray(),0,33);
+                Check(Receive()=="reading","first request reserved grant");
+                Check(primary.ReadByte()==10,"grant consumed before returning bytes");primary.WriteByte(0);
+                PhonePull(false);
+                Check(Ask("release")=="ok","finish first reader");
+                foreach(var b in frame)Check(first.ReadByte()==b,"first request text");
+            }
+            PhonePull(false);
+        }
+        WaitState("paired");
+        Console.WriteLine("PASS precise grants and concurrent one-shot requests");
     }
     static void Pictures(){
         using(var primary=Modern(10)){
@@ -229,7 +247,9 @@ class Compare {
             for(int i=0;i<50 && Ask("sleep")!="yes";i++)Thread.Sleep(20);
             Check(Ask("sleep")=="yes","USB sleep entered");
             LocalUpdate();
-            RouteCheck(true);
+            RouteCheck(false);
+            Send("read");Check(s.ReadByte()==10,"check screen state before pull");s.WriteByte(9);
+            Check(Receive()=="denied","standby shortcut not replayed");
             Check(Ask("sleep")=="yes","preflight preserves standby");
             Check(Ask("allow")=="ok","grant while sleeping");
             Thread.Sleep(66000);
@@ -251,17 +271,20 @@ class Compare {
             Pull(s);
         }
         WaitState("paired");
+        int baseline=int.Parse(Ask("switches"));
         for(int i=0;i<12;i++){
             using(var wifi=Modern(10)){
                 RouteCheck(true);
                 using(var usb=Modern(10,9)){
                     Check(usb.ReadByte()==10,"USB handover status");
+                    Check(int.Parse(Ask("switches"))==baseline+i+1,"verified handover counted");
                     usb.WriteByte(0);
                     Pull(usb);
                 }
             }
             WaitState("paired");
             using(var fallback=Modern(10)) Pull(fallback);
+            Check(int.Parse(Ask("switches"))==baseline+i+1,"ordinary reconnect excluded");
             WaitState("paired");
         }
         Console.WriteLine("PASS USB sleep, wake, disconnect and 12 handovers with fallback");
@@ -556,7 +579,7 @@ class Compare {
             Start(args[reverse?0:1]);Benchmark();
             Check(Ask("forget")=="ok"&&Rejected(2,token),"revoke");
             Cleanup();id=Guid.NewGuid().ToString("N");
-            Start(args[1]);Pair(true);NamedSession();ModernSession(args[1]);Pictures();UsbSleep();
+            Start(args[1]);Pair(true);NamedSession();ModernSession(args[1]);PreciseGrants();Pictures();UsbSleep();
             Start(args[reverse?1:0]);Benchmark();
             if(reverse){Start(args[0]);using(var s=Connect())Pull(s);}
             Start(args[1]);using(var s=Connect())Pull(s);

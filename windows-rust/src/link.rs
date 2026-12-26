@@ -20,7 +20,7 @@ use windows_sys::Win32::{
     System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects},
 };
 use zeroize::Zeroizing;
-pub const BUILD: u32 = 16;
+pub const BUILD: u32 = 17;
 const APK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ClipNear.apk"));
 type Tls = StreamOwned<ServerConnection, TcpStream>;
 pub enum Content {
@@ -146,6 +146,28 @@ impl Peer {
         }
     }
 }
+// Older phones only recognise grant bytes 10..12.
+fn detailed_grants(version: &str) -> bool {
+    let (base, tag) = version.split_once('-').unwrap_or((version, ""));
+    let mut parts = base.split('.').map(str::parse::<u32>);
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(Ok(a)), Some(Ok(b)), Some(Ok(c)), None) => {
+            (a, b, c) > (0, 4, 0)
+                || ((a, b, c) == (0, 4, 0)
+                    && (tag.is_empty()
+                        || tag
+                            .strip_prefix("test")
+                            .and_then(|v| v.parse::<u32>().ok())
+                            .is_some_and(|n| n >= 2)))
+        }
+        _ => false,
+    }
+}
+struct Handoff {
+    source: IpAddr,
+    checked: Instant,
+    previous: Option<&'static str>,
+}
 #[derive(Default)]
 struct State {
     phone: Option<[u8; 32]>,
@@ -153,6 +175,9 @@ struct State {
     once: bool,
     images: bool,
     last_response: Option<Instant>,
+    usb: bool,
+    handoff: Option<Handoff>,
+    switches: u32,
     persistent: bool,
     version: Option<String>,
     since: Option<Instant>,
@@ -181,6 +206,17 @@ impl State {
         }
     }
     fn permission(&self) -> u8 {
+        if self.share && self.version.as_deref().is_some_and(detailed_grants) {
+            if self.once {
+                return 13;
+            }
+            if !self.images {
+                return 14;
+            }
+            if !self.persistent {
+                return 15;
+            }
+        }
         if self.persistent {
             12
         } else if self.share {
@@ -199,6 +235,7 @@ impl State {
         }
         self.checking = false;
         self.usb_sleep = false;
+        self.usb = false;
         self.timed_out = false;
         if let Some((_, done)) = self.pending.take() {
             done(Err("连接已中断，请重试"))
@@ -212,11 +249,13 @@ impl State {
 }
 pub struct View {
     pub online: bool,
+    pub switches: u32,
     pub once: bool,
     pub images: bool,
     pub persistent: bool,
     pub checking: bool,
     pub usb_sleep: bool,
+    pub usb: bool,
     pub timed_out: bool,
     pub paired: bool,
     pub waiting: bool,
@@ -320,11 +359,13 @@ impl Link {
         let st = self.state.lock().unwrap();
         View {
             online: st.peer.is_some(),
+            switches: st.switches,
             once: st.once,
             images: st.images,
             persistent: st.persistent,
             checking: st.checking,
             usb_sleep: st.usb_sleep,
+            usb: st.usb,
             timed_out: st.timed_out,
             model: st.model.clone(),
             confirming: st.pairing.is_some(),
@@ -369,6 +410,9 @@ impl Link {
         fs::remove_file(self.dir.join("phone.bin"))?;
         st.persistent = false;
         st.last_issue = None;
+        st.handoff = None;
+        st.switches = 0;
+        st.last_response = None;
         st.last_transfer = None;
         st.reconnects = 0;
         st.phone = None;
@@ -442,16 +486,26 @@ impl Link {
             .last_response
             .map(|t| format!("{} 秒前", t.elapsed().as_secs()))
             .unwrap_or_else(|| "暂无".into());
-        let status = if st.usb_sleep {
-            "USB 熄屏待机"
-        } else if st.checking {
+        let status = if st.checking {
             "检测中"
+        } else if st.usb_sleep {
+            "USB 熄屏待机"
+        } else if st.usb {
+            "USB 网络共享"
         } else if st.peer.is_some() {
             "已连接"
         } else {
             "等待手机"
         };
-        format!("Windows {}  ·  Android {}\n{status} · 最近回应 {response}\n手机更新包  {package}\n{}  ·  已重连 {} 次\n最近传输  {}\n最近断线  {}\n\n仅统计本次运行，不保存文字。",env!("CARGO_PKG_VERSION"),st.version.as_deref().unwrap_or("未知"),duration,st.reconnects,transfer,st.last_issue.unwrap_or("暂无"))
+        let grant = match (st.share, st.once, st.persistent, st.images) {
+            (false, ..) => "未授权",
+            (_, true, ..) => "仅下一次请求",
+            (_, _, _, false) => "旧授权 · 仅文字",
+            (_, _, true, _) => "长期 · 文字和图片",
+            _ => "退出前 · 文字和图片",
+        };
+        let switches = st.switches;
+        format!("Windows {}  ·  Android {}\n手机读取  {grant}\n{status} · 最近回应 {response}\n手机更新包  {package}\n{}  ·  重连 {} 次 · 切换 USB {switches} 次\n最近传输  {}\n最近断线  {}\n\n仅统计本次运行，不保存文字。",env!("CARGO_PKG_VERSION"),st.version.as_deref().unwrap_or("未知"),duration,st.reconnects,transfer,st.last_issue.unwrap_or("暂无"))
     }
     pub fn pasted(&self, peer: &Arc<Peer>) {
         let mut st = self.state.lock().unwrap();
@@ -623,7 +677,17 @@ impl Link {
                 let ready = st.version.is_some()
                     && st.peer.is_some()
                     && st.pending.is_none()
-                    && !st.checking;
+                    && !st.checking
+                    && !st.usb;
+                st.handoff = if ready {
+                    Some(Handoff {
+                        source: s.sock.peer_addr()?.ip(),
+                        checked: Instant::now(),
+                        previous: st.last_issue,
+                    })
+                } else {
+                    None
+                };
                 drop(st);
                 return s.write_all(&[if ready { 5 } else { 8 }]);
             }
@@ -698,13 +762,22 @@ impl Link {
                     None => s.write_all(&[8]),
                 };
             }
-            if st.peer.is_some() {
-                st.last_issue = Some("旧连接被新连接替换");
-            }
-            if st.last_issue.is_some() {
-                st.reconnects += 1;
+            let source = s.sock.peer_addr()?.ip();
+            if let Some(check) = st.handoff.take().filter(|c| {
+                kind == 9 && c.source == source && c.checked.elapsed() < Duration::from_secs(10)
+            }) {
+                st.switches += 1;
+                st.last_issue = check.previous;
+            } else {
+                if st.peer.is_some() {
+                    st.last_issue = Some("旧连接被新连接替换");
+                }
+                if st.last_issue.is_some() {
+                    st.reconnects += 1;
+                }
             }
             st.stop();
+            st.usb = kind == 9;
             st.version = version;
             st.since = Some(Instant::now());
             st.last_response = st.since;
@@ -785,12 +858,14 @@ impl Link {
             s.write_all(&[name.len() as u8])?;
             s.write_all(name.as_bytes())?;
         }
-        if matches!(kind, 7 | 9) {
+        let modern = matches!(kind, 7 | 9);
+        let mut sent = 0;
+        if modern {
             let version = env!("CARGO_PKG_VERSION").as_bytes();
             s.write_all(&[version.len() as u8])?;
             s.write_all(version)?;
-            let status = self.state.lock().unwrap().permission();
-            s.write_all(&[status])?;
+            sent = self.state.lock().unwrap().permission();
+            s.write_all(&[sent])?;
         }
         let network = event()?;
         // USB sessions report screen state immediately, including reconnects while asleep.
@@ -801,7 +876,7 @@ impl Link {
         s.sock.set_read_timeout(Some(Duration::from_secs(4)))?;
         loop {
             let signalled = p.wait(&network, interval)?;
-            let pull = {
+            let (pull, verify_wake) = {
                 let mut st = self.state.lock().unwrap();
                 if !st.current(p) {
                     return Err(error());
@@ -818,10 +893,12 @@ impl Link {
                     done(Err("连接响应过慢，请重新按快捷键"));
                     continue;
                 }
-                signalled && st.pending.is_some()
+                let requested = signalled && st.pending.is_some();
+                (requested && !st.usb_sleep, requested && st.usb_sleep)
             };
-            let command = if matches!(kind, 7 | 9) && !pull {
-                self.state.lock().unwrap().permission()
+            let command = if modern && !pull {
+                sent = self.state.lock().unwrap().permission();
+                sent
             } else {
                 pull as u8
             };
@@ -839,11 +916,28 @@ impl Link {
                 if st.current(p) {
                     st.last_response = Some(Instant::now());
                 }
+                // An explicit shortcut can race with wake. Check screen state before
+                // asking the phone to open its clipboard, never queue a read until unlock.
+                let denied = if verify_wake && st.current(p) {
+                    if asleep {
+                        st.pending.take()
+                    } else {
+                        p.signal();
+                        None
+                    }
+                } else {
+                    None
+                };
                 if st.current(p) && (st.checking || st.usb_sleep != asleep) {
                     st.usb_sleep = asleep;
                     st.checking = false;
                     drop(st);
                     (self.changed)();
+                } else {
+                    drop(st);
+                }
+                if let Some((_, done)) = denied {
+                    done(Err("手机仍在待机，解锁后请重新按快捷键"));
                 }
                 continue;
             }
@@ -857,6 +951,10 @@ impl Link {
             }
             st.last_response = Some(Instant::now());
             let (_, done) = st.pending.take().ok_or_else(error)?;
+            // A grant change and a pull can share one wake event.
+            if modern && st.permission() != sent {
+                p.signal();
+            }
             let notify = std::mem::take(&mut st.checking);
             drop(st);
             if notify {
@@ -870,6 +968,30 @@ impl Link {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn precise_permission_is_backward_compatible() {
+        let mut s = State {
+            share: true,
+            once: true,
+            images: true,
+            ..Default::default()
+        };
+        for v in ["0.3.0-test6", "0.4.0-test1", "invalid"] {
+            s.version = Some(v.into());
+            assert_eq!(s.permission(), 11);
+        }
+        for v in ["0.4.0-test2", "0.4.0-test10", "0.4.0", "0.4.1", "1.0.0"] {
+            assert!(detailed_grants(v))
+        }
+        s.version = Some("0.4.0-test2".into());
+        assert_eq!(s.permission(), 13);
+        s.once = false;
+        assert_eq!(s.permission(), 15);
+        s.persistent = true;
+        assert_eq!(s.permission(), 12);
+        s.images = false;
+        assert_eq!(s.permission(), 14);
+    }
     #[test]
     fn boundaries() {
         for s in [

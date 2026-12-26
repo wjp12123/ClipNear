@@ -39,7 +39,8 @@ class RetryPlan {
 class RoutePlan {
     @Volatile private var avoidUntil=0L
     fun usbLost(now:Long) { avoidUntil=now+60000L }
-    fun preferLan(now:Long)=now<avoidUntil
+    fun cooldown(now:Long)=(avoidUntil-now).coerceAtLeast(0)
+    fun preferLan(now:Long)=cooldown(now)>0
     fun canSwitch(now:Long,awake:Boolean,busy:Boolean)=awake && !busy && !preferLan(now)
 }
 
@@ -77,7 +78,18 @@ fun permissionLabel(code:Int) = when(code) {
     10 -> "电脑尚未授权"
     11 -> "电脑已临时授权"
     12 -> "电脑已长期授权"
+    13 -> "仅允许取一次，请求失败也会用掉授权"
+    14 -> "旧授权仅限文字，需图片请在电脑关闭后重新授权"
+    15 -> "允许读取文字和图片，直到电脑程序退出"
     else -> "旧版电脑未报告授权状态"
+}
+fun diagnosticHint(issue:String)=when(issue){
+    "无法验证电脑连接" -> "先核对配对电脑，不要向陌生地址重复尝试"
+    "电脑地址不可达" -> "确认两端网络，检查 VPN 或访客网络隔离"
+    "未能连接电脑端" -> "检查电脑端是否运行及防火墙是否允许 TCP 43782"
+    "USB 未发现电脑" -> "检查 USB 共享网卡，可手动输入电脑的 USB 地址"
+    "电脑响应超时" -> "请唤醒电脑，确认共享未关闭"
+    else -> "检查电脑端是否运行以及两端网络是否互通"
 }
 fun shouldProbe(modern:Boolean,elapsed:Long,force:Boolean,sleeping:Boolean=false)=modern && (sleeping || force || elapsed>=10000)
 

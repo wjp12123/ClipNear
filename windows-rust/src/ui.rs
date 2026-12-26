@@ -37,7 +37,7 @@ const REPLY: u32 = WM_APP + 5;
 const RESTORE: u32 = WM_APP + 6;
 const TRAY_ACTION: u32 = WM_APP + 7;
 pub const OPEN: u32 = WM_APP + 8;
-pub const TITLE: *const u16 = w!("ClipNear  ·  Rust 0.4.0-test1");
+pub const TITLE: *const u16 = w!("ClipNear  ·  Rust 0.4.0-test2");
 static TASKBAR: OnceLock<u32> = OnceLock::new();
 const RUN: *const u16 = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 fn wide(s: &str) -> Vec<u16> {
@@ -457,6 +457,12 @@ impl Panel {
             "手机响应超时".into()
         } else if state.usb_sleep && !state.checking {
             "USB · 手机熄屏，等待唤醒".into()
+        } else if state.usb && state.online && !state.checking {
+            if state.switches > 0 {
+                format!("USB 网络共享 · 已切换 {} 次", state.switches)
+            } else {
+                "已连接 · USB 网络共享".into()
+            }
         } else if let Some(name) = state.model.as_deref() {
             format!("{} · {name}", status.text())
         } else if state.online {
@@ -848,7 +854,9 @@ pub fn run(
                         let status = link.view();
                         if !status.checking {
                             manual_check = false;
-                            let msg = if status.online {
+                            let msg = if status.usb_sleep {
+                                "手机已回应，仍在熄屏待机。请先解锁手机。"
+                            } else if status.online {
                                 "手机响应正常。仅验证当前连接，未读取剪贴板。"
                             } else {
                                 "连接已中断，请检查手机网络和后台运行权限。"

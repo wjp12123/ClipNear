@@ -353,7 +353,8 @@ class Main : Activity() {
             !enabled->"地址有变化时，可在这里更新电脑地址。"
             !allowed->"请允许 ClipNear 显示悬浮窗，返回后将自动尝试连接。"
             Remote.needsNetwork->"可用数据线连接电脑并开启 USB 网络共享，或连接电脑所在的局域网。若未识别共享网卡，可手动输入电脑地址。"
-            !online->"确认电脑已运行 ClipNear。使用 USB 共享时若自动查找失败，可手动输入电脑的 USB 网卡地址。"
+            Remote.retrying->diagnosticHint(Remote.status.substringBefore("，"))
+            !online->"正在连接配对电脑，未识别共享网卡时可手动输入电脑地址。"
             Remote.checking->"等待配对电脑通过原连接回应，超时后会自动重连。"
             Remote.permission==10->"请在电脑端选择授权期限。未授权时仍可在电脑上取手机内容。"
             else->permissionLabel(Remote.permission)+"。复制成功会替换手机剪贴板。"
@@ -365,7 +366,7 @@ class Main : Activity() {
         choose.visibility=if(connected && Remote.imagePeer()!=null) View.VISIBLE else View.GONE
         choose.text=if(Remote.pendingImage) "待电脑取图 · 点击取消" else "选图给电脑"
         save.visibility=if(ImageProvider.recent()!=null) View.VISIBLE else View.GONE
-        fetch.text=if(Remote.imagePeer()!=null) "复制电脑文字或图片" else "复制电脑文字到手机"
+        fetch.text=if(Remote.imagePeer()!=null && Remote.permission!=14) "复制电脑文字或图片" else "复制电脑文字到手机"
         fetch.visibility=if(connected && Remote.permission!=10) View.VISIBLE else View.GONE
         retry.visibility=if(enabled && allowed && !Remote.invalid && !Remote.checking) View.VISIBLE else View.GONE
         retry.text=if(online) "检测连接" else "立即重试"

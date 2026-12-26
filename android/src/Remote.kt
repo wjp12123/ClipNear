@@ -22,7 +22,7 @@ class Remote : Service() {
     companion object {
         const val STATE = "app.clipnear.STATE"
         private const val CHANNEL = "link"
-        private enum class Phase { STOPPED, CONNECTING, NETWORK, RETRYING, ONLINE, INVALID }
+        private enum class Phase { STOPPED, CONNECTING, SWITCHING, NETWORK, RETRYING, ONLINE, INVALID }
         private var phase=Phase.STOPPED
         val online get() = phase==Phase.ONLINE
         val checking get() = online && active?.probing!=null
@@ -60,14 +60,18 @@ class Remote : Service() {
             val transfer=if(r.transfer==0L) "暂无" else "${r.direction} · ${(now-r.transfer)/1000} 秒前"
             val link=r.currentNet?.label ?: if(r.usbDetected) "已检测到 USB 网卡" else "未检测到 USB 网卡"
             val standby=if(r.usbSession) " · 支持熄屏待机" else ""
-            val response=if(r.lastReceived==0L) "暂无" else "${(now-r.lastReceived)/1000} 秒前"
+            val received=r.lastReceived.takeIf { it!=0L } ?: r.lastReply
+            val response=if(received==0L) "暂无" else "${(now-received).coerceAtLeast(0)/1000} 秒前"
+            val cooldown=r.routes.cooldown(now)
+            val access=if(online) permissionLabel(permission) else "待连接后确认"
             val hint=when {
                 needsNetwork->"请开启 USB 共享或连接同一局域网"
-                retrying->"检查电脑是否运行、网络隔离及防火墙"
+                retrying->diagnosticHint(status.substringBefore("，"))
                 checking->"正在等待原连接回应"
+                cooldown>0 && r.currentNet?.network!=null->"USB 恢复检查还需约 ${(cooldown+999)/1000} 秒"
                 else->""
             }
-            return "$status\n最近回应  $response\n$hint\n$link$standby\nWindows ${version.ifEmpty { "未知" }}\n在线 ${uptime/60} 分 ${uptime%60} 秒 · 已重连 ${r.reconnects} 次\n最近传输  $transfer\n最近断线  ${r.lastIssue}\n\n最近连接事件\n${r.events.joinToString("\n").ifEmpty { "暂无" }}\n\n仅统计本次服务运行，不保存文字。"
+            return "$status\n最近回应  $response\n$access\n$hint\n$link$standby\nWindows ${version.ifEmpty { "未知" }}\n在线 ${uptime/60} 分 ${uptime%60} 秒 · 重连 ${r.reconnects} 次 · 切换 USB ${r.switches} 次\n最近传输  $transfer\n最近断线  ${r.lastIssue}\n\n最近连接事件\n${r.events.joinToString("\n").ifEmpty { "暂无" }}\n\n仅统计本次服务运行，不保存文字。"
         }
         private const val RETRY = "app.clipnear.RETRY"
         private const val STOP = "app.clipnear.STOP"
@@ -131,6 +135,8 @@ class Remote : Service() {
     }
     private var since=0L
     private var reconnects=0
+    private var switches=0
+    @Volatile private var lastReply=0L
     private var lastIssue="暂无"
     private var transfer=0L
     private var direction=""
@@ -144,7 +150,7 @@ class Remote : Service() {
         val primary=current ?: return feedback("请先连接电脑")
         val net=currentNet ?: return feedback("请先连接电脑")
         val ip=primary.inetAddress?.hostAddress ?: return feedback("连接已断开")
-        val images=pictureVersion(version)
+        val images=pictureVersion(version) && permission!=14
         val limit=if(images) 30000L else FetchSlot.TIMEOUT
         val request=fetches.begin(SystemClock.elapsedRealtime(),limit) ?: return feedback("正在取电脑内容")
         val handler=Handler(mainLooper)
@@ -241,11 +247,14 @@ class Remote : Service() {
             if (intent.action==Intent.ACTION_SCREEN_OFF) {
                 fetches.cancel()
                 clearImage()
+                if(probing!=null){
+                    probing=null
+                    sendBroadcast(Intent(STATE).setPackage(packageName))
+                }
                 if(live && enabled && usbSession) {
                     val socket=current ?: return
                     val path=currentNet ?: return
                     recordEvent("熄屏，通知电脑待机")
-                    probing=null
                     requestHeartbeat(socket,path)
                 }
                 return
@@ -305,7 +314,7 @@ class Remote : Service() {
                     recordEvent("USB 验证未通过，保留局域网")
                 } else {
                     handoff.set(usb to address)
-                    update("USB 已验证，正在切换",Phase.CONNECTING)
+                    update("USB 已验证，正在切换",Phase.SWITCHING)
                     reconnect(primary)
                 }
             }
@@ -340,7 +349,7 @@ class Remote : Service() {
                 reportProbe(lastReceived)
             } else if(live && enabled && current===primary) {
                 update("电脑未回应，正在重连",Phase.CONNECTING)
-                reconnect()
+                reconnect(primary)
             }
         },if(net.usb!=null) 3000 else 5000)
         requestHeartbeat(primary,net)
@@ -385,17 +394,18 @@ class Remote : Service() {
             .setOngoing(true).setOnlyAlertOnce(true).setContentIntent(open)
             .addAction(Notification.Action.Builder(null as android.graphics.drawable.Icon?,"暂停",stop).build()).build()
     }
-    private fun update(text:String,next:Phase=Phase.RETRYING,name:String="Windows",pcVersion:String="",grant:Int=0) {
+    private fun update(text:String,next:Phase=Phase.RETRYING,name:String="Windows",pcVersion:String="",grant:Int=0,switched:Boolean=false) {
         Handler(mainLooper).post {
             if (live && (status!=text || phase!=next || computer!=name || permission!=grant || version!=pcVersion)) {
                 if(next==Phase.ONLINE && phase!=Phase.ONLINE) {
-                    if(since!=0L) reconnects++
+                    if(switched) switches++ else if(since!=0L) reconnects++
+                    if(phase==Phase.SWITCHING && !switched) recordEvent("USB 切换未完成，已恢复原连接方式")
                     since=SystemClock.elapsedRealtime()
                     recordEvent(text)
                 }
                 if(next!=Phase.ONLINE && phase==Phase.ONLINE) {
                     val reason=text.substringBefore("，")
-                    if(!text.startsWith("USB 已验证")) lastIssue=reason
+                    if(next!=Phase.SWITCHING) lastIssue=reason
                     recordEvent(reason)
                 }
                 permission=grant
@@ -611,7 +621,7 @@ class Remote : Service() {
                             DataInputStream(input).readFully(bytes)
                             bytes.decodeToString().also { if(!it.matches(Regex("[A-Za-z0-9.-]+"))) throw IOException() }
                         }else ""
-                        var grant=if(modern) input.read().also { if(it !in 10..12) throw IOException() } else 0
+                        var grant=if(modern) input.read().also { if(it !in 10..15) throw IOException() } else 0
                         sessions.connected()
                         established=true
                         if (live && enabled && prefs.getString(net.key,null)!=ip) prefs.edit().putString(net.key,ip).apply()
@@ -621,11 +631,12 @@ class Remote : Service() {
                         lastReceived=SystemClock.elapsedRealtime()
                         retry.connected(lastReceived)
                         if(net.network!=null) Handler(mainLooper).postDelayed({ considerUsb() },2500)
-                        update("已连接 · ${net.label}",Phase.ONLINE,pc,pcVersion,grant)
+                        update("已连接 · ${net.label}",Phase.ONLINE,pc,pcVersion,grant,
+                            target!=null && net.usb==target.first && ip==target.second)
                         while (live && enabled) {
                             val command=input.read()
                             if(command<0) throw EOFException()
-                            val statusFrame=modern && command in 10..12
+                            val statusFrame=modern && command in 10..15
                             val response=if(command==0 || statusFrame) heartbeat(kind,power.isInteractive) else 0
                             val timeout=if(kind==9 && command==1) idleTimeout else idleLimit(response,kind)
                             if (idleTimeout!=timeout) {
@@ -647,7 +658,7 @@ class Remote : Service() {
                                 Handler(mainLooper).post { considerUsb() }
                             }
                             when (command) {
-                                in 10..12 -> {
+                                in 10..15 -> {
                                     if(!statusFrame) throw IOException()
                                     out.write(response)
                                     if(grant!=command) {
@@ -686,6 +697,7 @@ class Remote : Service() {
                     val now=SystemClock.elapsedRealtime()
                     if(established) retry.disconnected(now)
                     if(net.usb!=null && (established || target!=null)) routes.usbLost(now)
+                    if(established && lastReceived!=0L) lastReply=lastReceived
                     lastReceived=0L
                     usbSession=false
                     probing=null
